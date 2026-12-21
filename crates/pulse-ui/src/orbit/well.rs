@@ -388,8 +388,11 @@ pub fn build_clone_midpoint_pill(
     let mid_y = (a.cy + b.cy) * 0.5;
     let ctrl_x = mid_x + (well.cx - mid_x) * 0.22;
     let ctrl_y = mid_y + (well.cy - mid_y) * 0.22;
-    let bx = 0.25 * a.cx + 0.5 * ctrl_x + 0.25 * b.cx;
-    let by = 0.25 * a.cy + 0.5 * ctrl_y + 0.25 * b.cy;
+    // Place badge at t=0.34 along the quadratic curve to stay clear of central orb nameplates
+    let t: f32 = 0.34;
+    let inv = 1.0 - t;
+    let bx = inv * inv * a.cx + 2.0 * inv * t * ctrl_x + t * t * b.cx;
+    let by = inv * inv * a.cy + 2.0 * inv * t * ctrl_y + t * t * b.cy;
     let label = if shared_lines > 0 {
         format!("≈ {shared_lines}L")
     } else if is_stem_twin {

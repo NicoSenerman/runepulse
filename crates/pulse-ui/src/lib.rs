@@ -170,7 +170,7 @@ pub fn run_desktop_with_demo(demo_mode: bool) {
     let init_fn: fn() -> AppState = if demo_mode {
         || {
             let mut st = AppState::new_live();
-            st.seed_signals_fixture();
+            st.seed_showcase_fixture();
             st
         }
     } else {

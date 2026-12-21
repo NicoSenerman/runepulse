@@ -289,7 +289,7 @@ pub fn build_orbital_constellation(
                     pal.purple_rgb,
                     intensity,
                 ));
-                if hovered_pair || zoom_scale >= 1.30 {
+                if zoom_scale >= 1.30 {
                     canvas = canvas.child(build_clone_midpoint_pill(
                         &host_id,
                         orb,

@@ -298,8 +298,18 @@ impl AppState {
             tx.unclipped_flights();
         }
         let narrow = self.is_narrow() || will_dock;
-        let fi = FileInspectorState::new(host_id.clone(), path.clone(), matched_id, narrow);
+        let mut fi = FileInspectorState::new(host_id.clone(), path.clone(), matched_id, narrow);
         let base = fi.diff_base;
+        if self.cmd_tx.is_none() {
+            let file_node = self
+                .host_index(&host_id)
+                .and_then(|idx| self.hosts[idx].files.iter().find(|f| f.path == path));
+            let resp =
+                super::fixtures::build_demo_file_inspect_response(&host_id, &path, file_node);
+            fi.apply_response(resp, narrow);
+            self.inspector = Some(InspectorState::File(Box::new(fi)));
+            return;
+        }
         self.inspector = Some(InspectorState::File(Box::new(fi)));
         self.send_cmd(WorkerCmd::FetchFile {
             host_id,
@@ -316,7 +326,18 @@ impl AppState {
         tx: &mut Tx,
     ) {
         tx.unclipped_flights();
-        let fi = FolderInspectorState::new(host_id.clone(), root_path.clone(), matched_id);
+        let mut fi = FolderInspectorState::new(host_id.clone(), root_path.clone(), matched_id);
+        if self.cmd_tx.is_none() {
+            let files = self
+                .host_index(&host_id)
+                .map(|idx| self.hosts[idx].files.as_slice())
+                .unwrap_or(&[]);
+            fi.apply_tree(super::fixtures::build_demo_tree_response(
+                &host_id, &root_path, files,
+            ));
+            self.inspector = Some(InspectorState::Folder(Box::new(fi)));
+            return;
+        }
         self.inspector = Some(InspectorState::Folder(Box::new(fi)));
         self.send_cmd(WorkerCmd::FetchTree {
             host_id,
