@@ -1,0 +1,47 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/pulse-protocol",
+    "crates/runepulsed",
+    "crates/pulse-ui",
+    "bin/runepulse",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license-file = "LICENSE"
+description = "Live GPU-rendered architectural radar for supervising autonomous coding agents"
+readme = "README.md"
+keywords = ["agents", "devtools", "visualization", "observability", "rune"]
+categories = ["development-tools", "visualization"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+await_holding_lock = "warn"
+dbg_macro = "warn"
+todo = "warn"
+
+[workspace.dependencies]
+pulse-protocol = { path = "crates/pulse-protocol" }
+pulse-ui = { path = "crates/pulse-ui" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+
+rune = { git = "https://github.com/anomalyco/rune", rev = "ac1a90b411a0f15551d98542e684ad32734bd3e5" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "ac1a90b411a0f15551d98542e684ad32734bd3e5", features = ["markdown", "mermaid"] }
+rune-http = { git = "https://github.com/anomalyco/rune", rev = "ac1a90b411a0f15551d98542e684ad32734bd3e5" }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+codegen-units = 8

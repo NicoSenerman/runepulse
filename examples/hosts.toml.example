@@ -1,0 +1,15 @@
+# Copy to ~/.config/runepulse/hosts.toml
+default_host = "local"
+
+[[hosts]]
+id = "local"
+label = "local"
+url = "http://127.0.0.1:7742"
+
+# Optional remote host over Tailscale / WireGuard / SSH tunnel:
+# [[hosts]]
+# id = "devbox"
+# label = "devbox"
+# url = "http://devbox:7742"
+# zed_ssh = "devbox"
+# bearer_token_env = "RUNEPULSE_TOKEN_DEVBOX"

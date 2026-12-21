@@ -1,0 +1,23 @@
+# Copy to ~/.config/runepulse/daemon.toml
+host_name = "devbox"
+port = 7742
+
+# By default runepulsed binds 127.0.0.1 only.
+# Any non-loopback IP requires `bearer_token` (or RUNEPULSE_TOKEN env var).
+bind_ips = ["127.0.0.1"]
+# bearer_token = "replace-with-a-random-32-byte-hex-token"
+
+# Directories runepulsed is allowed to inspect (PathJail boundary).
+allowed_roots = [
+    "~/projects",
+    "~/code",
+]
+
+# Repositories to watch passively on startup (even without agent hooks).
+watch_repos = [
+    # "~/projects/my-app",
+]
+
+max_watched_repos = 16
+max_file_bytes = 2097152
+file_ttl_secs = 1800

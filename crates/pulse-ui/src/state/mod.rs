@@ -1,0 +1,248 @@
+pub mod fixtures;
+pub mod inspector_state;
+pub mod milestones;
+pub mod reducers;
+pub mod selectors;
+pub mod viewport;
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::mpsc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use pulse_protocol::{AgentInfo, AgentStatus, FileNode, RepoInfo, TimelineEvent};
+use rune::Tx;
+use rune_kit::{WheelMode, ZoomPan};
+
+use crate::hosts::{HostConfig, WorkerCmd, load_hosts_config};
+use crate::theme::{Palette, ThemeConfig};
+
+pub use inspector_state::{
+    AgentPopoverState, FileInspectorState, FileViewTab, FolderInspectorState, InspectorFallbacks,
+    InspectorState,
+};
+pub use milestones::{ArchMilestone, AwaySummary, MilestoneKind};
+pub use viewport::{DockMode, ScreenClass, ViewportProfile};
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HostConnStatus {
+    Connecting,
+    Connected,
+    Reconnecting,
+    Offline,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SelectedHost {
+    One(usize),
+    All,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ViewMode {
+    Constellation,
+    Agents,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StageFilter {
+    All,
+    EditsOnly,
+    LargeFiles,
+}
+
+pub struct HostRuntime {
+    pub config: HostConfig,
+    pub status: HostConnStatus,
+    pub agents: Vec<AgentInfo>,
+    pub repos: Vec<RepoInfo>,
+    pub files: Vec<FileNode>,
+    pub timeline: VecDeque<TimelineEvent>,
+    pub bulk_notices: HashMap<String, (usize, u64)>,
+    pub zoom: ZoomPan,
+    pub last_event_ms: u64,
+}
+
+impl HostRuntime {
+    pub fn new(config: HostConfig) -> Self {
+        Self {
+            config,
+            status: HostConnStatus::Connecting,
+            agents: Vec::new(),
+            repos: Vec::new(),
+            files: Vec::new(),
+            timeline: VecDeque::with_capacity(250),
+            bulk_notices: HashMap::new(),
+            zoom: ZoomPan::new().with_wheel_mode(WheelMode::Zoom),
+            last_event_ms: 0,
+        }
+    }
+
+    pub fn active_agent_count(&self) -> usize {
+        self.agents
+            .iter()
+            .filter(|a| matches!(a.status, AgentStatus::Working | AgentStatus::Blocked))
+            .count()
+    }
+
+    pub fn blocked_or_error_count(&self) -> usize {
+        self.agents
+            .iter()
+            .filter(|a| {
+                a.status == AgentStatus::Blocked
+                    || a.bash_error_streak > 0
+                    || (a.status == AgentStatus::Working
+                        && a.last_exit_code.is_some_and(|c| c != 0))
+            })
+            .count()
+    }
+}
+
+pub struct AppState {
+    pub hosts: Vec<HostRuntime>,
+    pub all_zoom: ZoomPan,
+    pub selected_host: SelectedHost,
+    pub view_mode: ViewMode,
+    pub filter: StageFilter,
+    pub theme: ThemeConfig,
+    pub reduced_motion: bool,
+    pub frozen: bool,
+    pub docked_split: bool,
+    pub split_ratio_h: f32,
+    pub split_ratio_v: f32,
+    pub hovered_agent: Option<(String, String)>,
+    pub hovered_file: Option<(String, String)>,
+    pub focused_repo: Option<(String, String)>,
+    /// Per-repo manual drag offsets `(host_id, repo_root) -> [dx, dy]` in canvas world points.
+    pub repo_offsets: HashMap<(String, String), [f32; 2]>,
+    pub help_open: bool,
+    pub spotlight_away: bool,
+    pub last_interaction_ms: u64,
+    pub milestones: Vec<ArchMilestone>,
+    pub nudge_copied_ms: Option<u64>,
+    /// Bumped on 1Hz cooldown ticks while hot orbs exist so Rune redraws cooling curves.
+    pub tick_epoch: u64,
+    pub cooldown_ticks: u64,
+    pub inspector: Option<InspectorState>,
+    pub fallbacks: InspectorFallbacks,
+    pub viewport: [f32; 2],
+    pub stage_size: [f32; 2],
+    pub cmd_tx: Option<mpsc::Sender<WorkerCmd>>,
+}
+
+impl AppState {
+    pub fn new_live() -> Self {
+        let cfg = load_hosts_config();
+        let default_idx = cfg
+            .hosts
+            .iter()
+            .position(|h| h.id == cfg.default_host)
+            .unwrap_or(0);
+        let hosts = cfg.hosts.into_iter().map(HostRuntime::new).collect();
+        let theme = if rune::is_headless() {
+            ThemeConfig::default()
+        } else {
+            ThemeConfig::load_from_system()
+        };
+        Self {
+            hosts,
+            all_zoom: ZoomPan::new().with_wheel_mode(WheelMode::Zoom),
+            selected_host: SelectedHost::One(default_idx),
+            view_mode: ViewMode::Constellation,
+            filter: StageFilter::All,
+            theme,
+            reduced_motion: false,
+            frozen: false,
+            docked_split: true,
+            split_ratio_h: 0.54,
+            split_ratio_v: 0.46,
+            hovered_agent: None,
+            hovered_file: None,
+            focused_repo: None,
+            repo_offsets: HashMap::new(),
+            help_open: false,
+            spotlight_away: false,
+            last_interaction_ms: now_ms(),
+            milestones: Vec::new(),
+            nudge_copied_ms: None,
+            tick_epoch: 0,
+            cooldown_ticks: 0,
+            inspector: None,
+            fallbacks: InspectorFallbacks::new(),
+            viewport: [1280.0, 820.0],
+            stage_size: [1280.0, 720.0],
+            cmd_tx: None,
+        }
+    }
+
+    pub fn palette(&self) -> Palette {
+        Palette::from_config(self.theme)
+    }
+
+    pub fn viewport_profile(&self) -> ViewportProfile {
+        ViewportProfile::from_size(self.viewport)
+    }
+
+    pub fn is_narrow(&self) -> bool {
+        self.viewport_profile().compact_hud
+    }
+
+    pub fn can_dock_split(&self) -> bool {
+        self.viewport_profile().can_dock_split()
+    }
+
+    pub fn host_index(&self, host_id: &str) -> Option<usize> {
+        self.hosts.iter().position(|h| h.config.id == host_id)
+    }
+
+    pub fn send_cmd(&self, cmd: WorkerCmd) {
+        if let Some(ref tx) = self.cmd_tx {
+            let _ = tx.send(cmd);
+        }
+    }
+
+    pub fn active_zoom(&self) -> &ZoomPan {
+        match self.selected_host {
+            SelectedHost::One(idx) => self
+                .hosts
+                .get(idx)
+                .map(|h| &h.zoom)
+                .unwrap_or(&self.all_zoom),
+            SelectedHost::All => &self.all_zoom,
+        }
+    }
+
+    pub fn active_zoom_mut(&mut self) -> &mut ZoomPan {
+        match self.selected_host {
+            SelectedHost::One(idx) => self
+                .hosts
+                .get_mut(idx)
+                .map(|h| &mut h.zoom)
+                .unwrap_or(&mut self.all_zoom),
+            SelectedHost::All => &mut self.all_zoom,
+        }
+    }
+
+    pub fn zoom_active_by(&mut self, factor: f32, tx: &mut Tx) {
+        self.active_zoom_mut().zoom_by(factor, tx);
+    }
+
+    pub fn reset_active_zoom(&mut self, tx: &mut Tx) {
+        let host_filter = match self.selected_host {
+            SelectedHost::One(idx) => self.hosts.get(idx).map(|h| h.config.id.clone()),
+            SelectedHost::All => None,
+        };
+        if let Some(hid) = host_filter {
+            self.repo_offsets.retain(|(h, _), _| h != &hid);
+        } else {
+            self.repo_offsets.clear();
+        }
+        self.active_zoom_mut().fit(tx);
+    }
+}

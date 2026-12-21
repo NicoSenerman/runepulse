@@ -1,0 +1,13 @@
+[Unit]
+Description=runepulse per-host agent activity daemon
+After=network-online.target tailscaled.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/runepulsed
+Restart=on-failure
+RestartSec=2
+Environment=RUST_LOG=runepulsed=info
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,12 @@
+[package]
+name = "runepulse"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pulse-ui = { workspace = true }
+rune = { workspace = true, default-features = true }
