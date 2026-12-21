@@ -36,22 +36,26 @@ pub fn build_help_overlay(_s: &AppState, pal: &Palette, effective_vp: [f32; 2]) 
     );
     let c_chords = signal_card(
         pal.search_violet,
-        "Clone Chords & Agent Beams",
+        "Duplicates & Agent Beams",
         &[
-            (pal.search_violet, "≈ Clone chord", false),
+            (pal.search_violet, "≈ Duplicate code", false),
             (pal.read_cyan, "— Agent beam", false),
+            (pal.delete_coral, "Stutter = loop", false),
         ],
-        "Violet chord links duplicated code or stem twins. Beams stutter during a thrash or A→B→A loop.",
+        "Dotted violet chord links files sharing copied code (zoom in for line count). Beams stutter coral on retry loops.",
         pal,
     );
     let c_thrash = signal_card(
         pal.blocked_yellow,
-        "Alarm Pills & Seismograph",
+        "Session Alarm Badges",
         &[
-            (pal.delete_coral, "KEY! / SKIP / GUT", false),
-            (pal.blocked_yellow, "ESC / ↺", false),
+            (pal.delete_coral, "KEY!", false),
+            (pal.delete_coral, "SKIP / −TST", false),
+            (pal.delete_coral, "GUT / STUB", false),
+            (pal.blocked_yellow, "ESC", false),
+            (pal.blocked_yellow, "↺ Revert loop", false),
         ],
-        "Session-delta alarms catch hardcoded keys, skipped/gutted tests, uncompensated deletions, escape hatches, and A→B→A loops.",
+        "Leaked secret · skipped/dropped tests · gutted file or placeholders · lint/type escapes · ↺ oscillating edits.",
         pal,
     );
 
@@ -155,7 +159,7 @@ pub fn build_help_overlay(_s: &AppState, pal: &Palette, effective_vp: [f32; 2]) 
     );
     if two_col {
         key_hdr = key_hdr.child(el().grow(1.0)).child(
-            text("Scroll zooms (blooms orbs & hidden labels) · drag space to pan · drag repo header to move")
+            text("Scroll zooms · drag space to pan · drag ⋮⋮ header to move repo")
                 .font(TYPE_MICRO)
                 .color(pal.muted),
         );
