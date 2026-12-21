@@ -11,9 +11,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use pulse_protocol::{AgentInfo, AgentStatus, FileNode, RepoInfo, TimelineEvent};
 use rune::Tx;
-use rune_kit::{WheelMode, ZoomPan};
 
 use crate::hosts::{HostConfig, WorkerCmd, load_hosts_config};
+use crate::orbit::camera::OrbitCamera;
 use crate::theme::{Palette, ThemeConfig};
 
 pub use inspector_state::{
@@ -65,7 +65,7 @@ pub struct HostRuntime {
     pub files: Vec<FileNode>,
     pub timeline: VecDeque<TimelineEvent>,
     pub bulk_notices: HashMap<String, (usize, u64)>,
-    pub zoom: ZoomPan,
+    pub camera: OrbitCamera,
     pub last_event_ms: u64,
 }
 
@@ -79,7 +79,7 @@ impl HostRuntime {
             files: Vec::new(),
             timeline: VecDeque::with_capacity(250),
             bulk_notices: HashMap::new(),
-            zoom: ZoomPan::new().with_wheel_mode(WheelMode::Zoom),
+            camera: OrbitCamera::new(),
             last_event_ms: 0,
         }
     }
@@ -106,7 +106,7 @@ impl HostRuntime {
 
 pub struct AppState {
     pub hosts: Vec<HostRuntime>,
-    pub all_zoom: ZoomPan,
+    pub all_camera: OrbitCamera,
     pub selected_host: SelectedHost,
     pub view_mode: ViewMode,
     pub filter: StageFilter,
@@ -152,7 +152,7 @@ impl AppState {
         };
         Self {
             hosts,
-            all_zoom: ZoomPan::new().with_wheel_mode(WheelMode::Zoom),
+            all_camera: OrbitCamera::new(),
             selected_host: SelectedHost::One(default_idx),
             view_mode: ViewMode::Constellation,
             filter: StageFilter::All,
@@ -207,33 +207,33 @@ impl AppState {
         }
     }
 
-    pub fn active_zoom(&self) -> &ZoomPan {
+    pub fn active_camera(&self) -> &OrbitCamera {
         match self.selected_host {
             SelectedHost::One(idx) => self
                 .hosts
                 .get(idx)
-                .map(|h| &h.zoom)
-                .unwrap_or(&self.all_zoom),
-            SelectedHost::All => &self.all_zoom,
+                .map(|h| &h.camera)
+                .unwrap_or(&self.all_camera),
+            SelectedHost::All => &self.all_camera,
         }
     }
 
-    pub fn active_zoom_mut(&mut self) -> &mut ZoomPan {
+    pub fn active_camera_mut(&mut self) -> &mut OrbitCamera {
         match self.selected_host {
             SelectedHost::One(idx) => self
                 .hosts
                 .get_mut(idx)
-                .map(|h| &mut h.zoom)
-                .unwrap_or(&mut self.all_zoom),
-            SelectedHost::All => &mut self.all_zoom,
+                .map(|h| &mut h.camera)
+                .unwrap_or(&mut self.all_camera),
+            SelectedHost::All => &mut self.all_camera,
         }
     }
 
     pub fn zoom_active_by(&mut self, factor: f32, tx: &mut Tx) {
-        self.active_zoom_mut().zoom_by(factor, tx);
+        self.active_camera_mut().zoom_by(factor, tx);
     }
 
-    pub fn reset_active_zoom(&mut self, tx: &mut Tx) {
+    pub fn reset_active_zoom(&mut self, _tx: &mut Tx) {
         let host_filter = match self.selected_host {
             SelectedHost::One(idx) => self.hosts.get(idx).map(|h| h.config.id.clone()),
             SelectedHost::All => None,
@@ -243,6 +243,6 @@ impl AppState {
         } else {
             self.repo_offsets.clear();
         }
-        self.active_zoom_mut().fit(tx);
+        self.active_camera_mut().reset();
     }
 }

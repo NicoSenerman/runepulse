@@ -4,15 +4,15 @@
 // - mode 2.0: Whisper-thin dotted violet harmonic clone chord between twin file orbs
 @fragment
 fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
-    let p0 = vec2<f32>(rune_param(0u), rune_param(1u));
-    let p1 = vec2<f32>(rune_param(2u), rune_param(3u));
-    let p2 = vec2<f32>(rune_param(4u), rune_param(5u));
+    let sz = max(u_rune.size, vec2<f32>(8.0, 8.0));
+    let p0 = vec2<f32>(rune_param(0u), rune_param(1u)) * sz;
+    let p1 = vec2<f32>(rune_param(2u), rune_param(3u)) * sz;
+    let p2 = vec2<f32>(rune_param(4u), rune_param(5u)) * sz;
     let tint = vec3<f32>(rune_param(6u), rune_param(7u), rune_param(8u));
     let intensity = rune_param(9u);
     let animated = rune_param(10u);
     let mode = rune_param(11u);
 
-    let sz = max(u_rune.size, vec2<f32>(8.0, 8.0));
     let px = in.uv * sz;
 
     var best_d2 = 1e18;

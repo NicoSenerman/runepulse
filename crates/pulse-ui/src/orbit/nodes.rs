@@ -80,7 +80,7 @@ pub fn build_file_orb_node(
             .group_scale(1.06)
             .press_scale(0.95)
             .motion(motion::SNAP)
-            .frame_motion(motion::SETTLE)
+            .frame_motion(motion::SNAP)
             .on_hover_change(move |st: &mut AppState, inside: bool, _tx: &mut Tx| {
                 st.set_hovered_file(&hid_hover, &path_hover, inside);
             })
@@ -122,7 +122,7 @@ pub fn build_file_orb_node(
             .group_scale(1.06)
             .press_scale(0.95)
             .motion(motion::SNAP)
-            .frame_motion(motion::SETTLE)
+            .frame_motion(motion::SNAP)
             .motion_intent(MotionIntent::PULSE)
             .shader(shader)
             .on_hover_change(move |st: &mut AppState, inside: bool, _tx: &mut Tx| {
@@ -384,12 +384,12 @@ pub fn build_equatorial_nameplate(
     } else {
         (orb.label_x, orb.label_y)
     };
-    let mut wrap = el()
-        .key(format!("plate-{host_id}-{}", file.path))
+    el().key(format!("plate-{host_id}-{}", file.path))
         .absolute(lx - box_w * 0.5, ly - box_h * 0.5)
         .w(box_w)
         .paint_order(if promoted { 30 } else { 10 })
-        .frame_motion(motion::SETTLE)
+        .frame_motion(motion::SNAP)
+        .transition(Transition::scale(0.95).combined(Transition::opacity()))
         .center()
         .opacity(if dimmed && !promoted {
             0.15
@@ -398,11 +398,7 @@ pub fn build_equatorial_nameplate(
         } else {
             1.0
         })
-        .child(plate);
-    if promoted && orb.label_tier == LabelTier::HoverOnly {
-        wrap = wrap.transition(Transition::scale(0.96).combined(Transition::opacity()));
-    }
-    wrap
+        .child(plate)
 }
 
 /// Renders a subtle 4px leader dot midway between an orb and its displaced nameplate.
@@ -433,6 +429,7 @@ pub fn build_plate_leader_tick(
             .size(4.0, 4.0)
             .radius(2.0)
             .paint_order(1)
+            .frame_motion(motion::SNAP)
             .fill(ctx.pal.tint(tint, 0.55)),
     )
 }
@@ -450,7 +447,7 @@ pub fn build_orbit_agent_beacon(
         .absolute(left, beacon.y - 14.0)
         .w(bw)
         .paint_order(20)
-        .frame_motion(motion::SETTLE)
+        .frame_motion(motion::SNAP)
         .center()
         .child(chip)
 }

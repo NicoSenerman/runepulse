@@ -76,15 +76,6 @@ pub fn build_stage(
         },
     };
 
-    let top_tint = pal.tint(pal.accent_cyan, if pal.dark { 0.025 } else { 0.03 });
-    let backdrop = el()
-        .key("stage-backdrop")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .fill(pal.stage_bg)
-        .gradient(top_tint, pal.stage_bg);
-
     let is_single_orbital =
         matches!(s.selected_host, SelectedHost::One(_)) && s.view_mode == ViewMode::Constellation;
     let body = if is_single_orbital {
@@ -116,7 +107,6 @@ pub fn build_stage(
                 st.stage_size = [r[2], r[3]];
             }
         })
-        .child(backdrop)
         .child(body)
 }
 

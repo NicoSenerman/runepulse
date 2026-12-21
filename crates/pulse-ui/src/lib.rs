@@ -388,4 +388,36 @@ mod tests {
         assert!(init.tick_cooldown());
         assert!(init.nudge_copied_ms.is_none());
     }
+
+    #[test]
+    fn semantic_zoom_unmasks_hidden_labels_and_keeps_plates_crisp() {
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut init = AppState::new_live();
+        init.seed_burst_fixture();
+        let mut rt = Runtime::new(init, view, (1360.0, 860.0), env);
+        rt.frame(0.0);
+
+        let plates_before = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("plate-")))
+            .count();
+
+        let mut tx = Tx::default();
+        rt.state.active_camera_mut().zoom_by(1.9, &mut tx);
+        rt.frame(1.0 / 60.0);
+
+        let plates_after = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("plate-")))
+            .count();
+        assert!(
+            plates_after > plates_before,
+            "semantic zoom should reveal hidden burst labels (before={plates_before}, after={plates_after})"
+        );
+    }
 }

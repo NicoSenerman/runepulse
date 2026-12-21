@@ -173,25 +173,58 @@ pub fn place_global_labels(
     canvas_h: f32,
     is_focused: bool,
 ) {
+    place_global_labels_for_zoom(wells, stage_w, canvas_h, is_focused, 1.0);
+}
+
+/// Camera-aware collision-proof nameplate placer across all repo wells.
+///
+/// At `zoom_scale > 1.0`, orbs spread apart in screen space while nameplates remain crisp 1x
+/// HUD cards: label budgets unlock smoothly so `+N more` hidden labels materialize, compact
+/// mutation labels upgrade to Full, and off-screen orbs never steal slots from visible ones.
+pub fn place_global_labels_for_zoom(
+    wells: &mut [PlacedRepoWell],
+    stage_w: f32,
+    canvas_h: f32,
+    is_focused: bool,
+    zoom_scale: f32,
+) {
     let mut obstacles: Vec<Rect> = Vec::new();
     for w in wells.iter() {
-        obstacles.push(Rect::from_xywh(
-            w.crest_x - 4.0,
-            w.crest_y - 4.0,
-            w.crest_w + 8.0,
-            w.crest_h + 8.0,
-        ));
+        if w.crest_x + w.crest_w > -12.0
+            && w.crest_x < stage_w + 12.0
+            && w.crest_y + w.crest_h > -12.0
+            && w.crest_y < canvas_h + 12.0
+        {
+            obstacles.push(Rect::from_xywh(
+                w.crest_x - 4.0,
+                w.crest_y - 4.0,
+                w.crest_w + 8.0,
+                w.crest_h + 8.0,
+            ));
+        }
         for b in &w.beacons {
-            obstacles.push(Rect::from_center(b.x, b.y, b.w + 8.0, 32.0));
+            if b.x + b.w * 0.5 > -12.0
+                && b.x - b.w * 0.5 < stage_w + 12.0
+                && b.y + 20.0 > -12.0
+                && b.y - 20.0 < canvas_h + 12.0
+            {
+                obstacles.push(Rect::from_center(b.x, b.y, b.w + 8.0, 32.0));
+            }
         }
         for sec in &w.sectors {
-            obstacles.push(Rect::from_center(sec.x, sec.y, sec.w + 6.0, 20.0));
+            if sec.x + sec.w * 0.5 > -12.0
+                && sec.x - sec.w * 0.5 < stage_w + 12.0
+                && sec.y + 12.0 > -12.0
+                && sec.y - 12.0 < canvas_h + 12.0
+            {
+                obstacles.push(Rect::from_center(sec.x, sec.y, sec.w + 6.0, 20.0));
+            }
         }
     }
 
     let budgets: Vec<usize> = wells
         .iter()
-        .map(|w| well_label_budget(w.radius, w.orbs.len(), is_focused))
+        .map(|w| well_label_budget_for_zoom(w.radius, w.orbs.len(), is_focused, zoom_scale))
         .collect();
     let mut used_in_well = vec![0usize; wells.len()];
 
@@ -203,10 +236,22 @@ pub fn place_global_labels(
     }
     order.sort_by(|a, b| b.2.total_cmp(&a.2));
 
+    let zoomed_view = (zoom_scale - 1.0).abs() > 0.01;
     for (wi, oi, _) in order {
         let well_r = wells[wi].radius;
-        let well_sparse = wells[wi].orbs.len() <= 8;
+        let well_sparse = wells[wi].orbs.len() <= 8 || zoom_scale >= 1.35;
         let orb = &mut wells[wi].orbs[oi];
+
+        // Skip off-screen orbs when zoomed/panned so visible orbs get every label slot.
+        if zoomed_view
+            && (orb.cx < -36.0
+                || orb.cx > stage_w + 36.0
+                || orb.cy < -36.0
+                || orb.cy > canvas_h + 36.0)
+        {
+            orb.label_tier = LabelTier::HoverOnly;
+            continue;
+        }
 
         // Default hover position: clear small orbs cleanly so read orbs are never covered
         let default_hw = orb.label_w * 0.5 + 8.0;
@@ -225,7 +270,20 @@ pub fn place_global_labels(
             continue;
         }
 
-        let desired_tier = orb.label_tier;
+        let desired_tier = if zoom_scale >= 1.25 && orb.is_mutation {
+            LabelTier::Full
+        } else if zoom_scale < 0.74 {
+            LabelTier::Compact
+        } else if orb.label_tier == LabelTier::HoverOnly {
+            // Re-evaluate previously hidden orbs when camera zooms in
+            if zoom_scale >= 1.35 && orb.is_mutation {
+                LabelTier::Full
+            } else {
+                LabelTier::Compact
+            }
+        } else {
+            orb.label_tier
+        };
         let tiers_to_try: &[LabelTier] = match desired_tier {
             LabelTier::Full => &[LabelTier::Full, LabelTier::Compact],
             LabelTier::Compact => &[LabelTier::Compact],
@@ -276,12 +334,30 @@ pub fn place_global_labels(
 }
 
 pub fn well_label_budget(well_radius: f32, orb_count: usize, is_focused: bool) -> usize {
+    well_label_budget_for_zoom(well_radius, orb_count, is_focused, 1.0)
+}
+
+pub fn well_label_budget_for_zoom(
+    well_radius: f32,
+    orb_count: usize,
+    is_focused: bool,
+    zoom_scale: f32,
+) -> usize {
     if orb_count <= 8 {
         return orb_count;
     }
+    if zoom_scale >= 1.55 {
+        return orb_count;
+    }
     let area_budget = ((well_radius / 32.0).powi(2) * 0.16).round() as usize;
-    let max_cap = if is_focused { 18 } else { 12 };
-    area_budget.clamp(6, max_cap).min(orb_count)
+    let base_cap = if is_focused { 18 } else { 12 };
+    let max_cap = if zoom_scale >= 1.0 {
+        ((base_cap as f32) * zoom_scale * zoom_scale).round() as usize
+    } else {
+        ((base_cap as f32) * zoom_scale).round().max(4.0) as usize
+    };
+    let min_cap = if zoom_scale < 0.75 { 4 } else { 6 };
+    area_budget.clamp(min_cap, max_cap).min(orb_count)
 }
 
 #[allow(clippy::too_many_arguments)]

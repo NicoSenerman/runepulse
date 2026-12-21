@@ -155,7 +155,7 @@ pub fn build_help_overlay(_s: &AppState, pal: &Palette, effective_vp: [f32; 2]) 
     );
     if two_col {
         key_hdr = key_hdr.child(el().grow(1.0)).child(
-            text("Scroll zooms · drag empty space to pan · drag repo cores to move")
+            text("Scroll zooms (blooms orbs & hidden labels) · drag space to pan · drag repo header to move")
                 .font(TYPE_MICRO)
                 .color(pal.muted),
         );

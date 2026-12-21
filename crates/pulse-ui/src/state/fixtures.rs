@@ -44,6 +44,14 @@ pub const SNAPSHOT_SCENES: &[SceneEntry] = &[
     ("signals", |s| {
         s.seed_signals_fixture();
     }),
+    ("signals-zoom", |s| {
+        s.seed_signals_fixture();
+        s.theme.variant = crate::theme::MonokaiVariant::Machine;
+        let mut tx = rune::Tx::default();
+        s.active_camera_mut().set_viewport([1440.0, 820.0]);
+        s.active_camera_mut()
+            .zoom_at(1.85, [540.0, 410.0], true, &mut tx);
+    }),
     ("empty", |s| {
         s.seed_empty_live_fixture();
     }),

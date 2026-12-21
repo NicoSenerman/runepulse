@@ -1,6 +1,6 @@
 use pulse_protocol::AgentStatus;
 use rune::tok::motion;
-use rune::{Color, Cursor, Drag, El, Phase, Tx, el, row, text};
+use rune::{Color, Cursor, Drag, El, Phase, Transition, Tx, el, row, text};
 
 use crate::format::{middle_truncate, repo_matched_id};
 use crate::orbit::layout::{PlacedAgentBeacon, PlacedOrb, PlacedRepoWell, PlacedSector};
@@ -19,6 +19,7 @@ pub fn add_repo_well_layer(
     well: &PlacedRepoWell,
     bucket: &RepoBucket<'_>,
     is_focused: bool,
+    allow_well_drag: bool,
 ) -> El {
     let pal = ctx.pal;
     let repo_name = bucket.repo_info.map(|r| r.name.clone()).unwrap_or_else(|| {
@@ -66,19 +67,14 @@ pub fn add_repo_well_layer(
 
     let pad = 10.0;
     let dia = (well.radius + pad) * 2.0;
-    let hid_drag = host_id.clone();
-    let rp_drag = root_owned.clone();
-    let well_bg = el()
+    let mut well_bg = el()
         .key(format!("well-{}-{}", h.config.id, well.root))
         .absolute(well.cx - well.radius - pad, well.cy - well.radius - pad)
         .size(dia, dia)
         .radius(dia * 0.5)
         .paint_order(-10)
-        .cursor(Cursor::Grab)
+        .frame_motion(motion::SNAP)
         .fill(Color::TRANSPARENT)
-        .on_drag(move |st: &mut AppState, d: &mut Drag, _tx: &mut Tx| {
-            apply_repo_drag(st, &hid_drag, &rp_drag, d);
-        })
         .shader(
             RepoMembraneUniforms {
                 heat: max_heat,
@@ -89,6 +85,15 @@ pub fn add_repo_well_layer(
             }
             .build(pal),
         );
+    if allow_well_drag {
+        let hid_drag = host_id.clone();
+        let rp_drag = root_owned.clone();
+        well_bg = well_bg.cursor(Cursor::Grab).on_drag(
+            move |st: &mut AppState, d: &mut Drag, tx: &mut Tx| {
+                apply_repo_drag(st, &hid_drag, &rp_drag, d, tx);
+            },
+        );
+    }
 
     let hid_focus = host_id.clone();
     let rp_focus = root_owned.clone();
@@ -98,12 +103,12 @@ pub fn add_repo_well_layer(
         .key(format!("crest-{host_id}-{root_owned}"))
         .items_center()
         .gap(8.0)
-        .px(11.0)
+        .px(10.0)
         .py(5.0)
         .radius(pal.radii.pill)
         .cursor(Cursor::Grab)
-        .on_drag(move |st: &mut AppState, d: &mut Drag, _tx: &mut Tx| {
-            apply_repo_drag(st, &hid_crest_drag, &rp_crest_drag, d);
+        .on_drag(move |st: &mut AppState, d: &mut Drag, tx: &mut Tx| {
+            apply_repo_drag(st, &hid_crest_drag, &rp_crest_drag, d, tx);
         })
         .fill(pal.tint(pal.bg, if pal.dark { 0.92 } else { 0.96 }))
         .border(
@@ -114,6 +119,7 @@ pub fn add_repo_well_layer(
                 pal.tint(hottest_col, if max_heat > 0.55 { 0.45 } else { 0.25 })
             },
         )
+        .child(text("⋮⋮").font(TYPE_MICRO).color(pal.tint(pal.muted, 0.55)))
         .child(
             row()
                 .items_center()
@@ -251,6 +257,7 @@ pub fn add_repo_well_layer(
         .absolute(well.crest_x, well.crest_y)
         .w(well.crest_w)
         .paint_order(15)
+        .frame_motion(motion::SNAP)
         .center()
         .child(crest);
 
@@ -272,6 +279,7 @@ fn build_sector_tick(
         .absolute(sec.x - sec.w * 0.5, sec.y - 8.0)
         .w(sec.w)
         .paint_order(-5)
+        .frame_motion(motion::SNAP)
         .center()
         .child(text(&sec.display).font(TYPE_MICRO).color(if sec.is_sprawl {
             pal.tint(pal.edit_amber, 0.85)
@@ -309,12 +317,13 @@ pub fn build_agent_tether(
         .absolute(min_x, min_y)
         .size(w, h)
         .paint_order(-2)
+        .frame_motion(motion::SNAP)
         .fill(Color::TRANSPARENT)
         .shader(
             AgentTetherUniforms {
-                p0: [beacon.x - min_x, beacon.y - min_y],
-                p1: [ctrl_x - min_x, ctrl_y - min_y],
-                p2: [target.cx - min_x, target.cy - min_y],
+                p0: [(beacon.x - min_x) / w, (beacon.y - min_y) / h],
+                p1: [(ctrl_x - min_x) / w, (ctrl_y - min_y) / h],
+                p2: [(target.cx - min_x) / w, (target.cy - min_y) / h],
                 tint_rgb: rgb,
                 intensity,
                 animated,
@@ -349,12 +358,13 @@ pub fn build_clone_chord(
         .absolute(min_x, min_y)
         .size(w, h)
         .paint_order(2)
+        .frame_motion(motion::SNAP)
         .fill(Color::TRANSPARENT)
         .shader(
             AgentTetherUniforms {
-                p0: [a.cx - min_x, a.cy - min_y],
-                p1: [ctrl_x - min_x, ctrl_y - min_y],
-                p2: [b.cx - min_x, b.cy - min_y],
+                p0: [(a.cx - min_x) / w, (a.cy - min_y) / h],
+                p1: [(ctrl_x - min_x) / w, (ctrl_y - min_y) / h],
+                p2: [(b.cx - min_x) / w, (b.cy - min_y) / h],
                 tint_rgb: rgb,
                 intensity,
                 animated: false,
@@ -364,16 +374,65 @@ pub fn build_clone_chord(
         )
 }
 
-fn apply_repo_drag(st: &mut AppState, host_id: &str, repo_root: &str, d: &mut Drag) {
+/// Compact midpoint violet badge on a clone chord when zoomed in or hovered.
+pub fn build_clone_midpoint_pill(
+    host_id: &str,
+    a: &PlacedOrb,
+    b: &PlacedOrb,
+    well: &PlacedRepoWell,
+    shared_lines: u32,
+    is_stem_twin: bool,
+    pal: &Palette,
+) -> El {
+    let mid_x = (a.cx + b.cx) * 0.5;
+    let mid_y = (a.cy + b.cy) * 0.5;
+    let ctrl_x = mid_x + (well.cx - mid_x) * 0.22;
+    let ctrl_y = mid_y + (well.cy - mid_y) * 0.22;
+    let bx = 0.25 * a.cx + 0.5 * ctrl_x + 0.25 * b.cx;
+    let by = 0.25 * a.cy + 0.5 * ctrl_y + 0.25 * b.cy;
+    let label = if shared_lines > 0 {
+        format!("≈ {shared_lines}L")
+    } else if is_stem_twin {
+        "≈ twin".to_string()
+    } else {
+        "≈ dup".to_string()
+    };
+    let pill_w = 58.0;
+    let pill_h = 20.0;
+    el().key(format!("clone-pill-{host_id}-{}-{}", a.path, b.path))
+        .absolute(bx - pill_w * 0.5, by - pill_h * 0.5)
+        .size(pill_w, pill_h)
+        .paint_order(12)
+        .frame_motion(motion::SNAP)
+        .transition(Transition::opacity())
+        .center()
+        .child(
+            row()
+                .px(5.0)
+                .py(1.5)
+                .radius(pal.radii.pill)
+                .fill(pal.tint(pal.bg, if pal.dark { 0.94 } else { 0.98 }))
+                .border(1.0, pal.tint(pal.search_violet, 0.72))
+                .child(text(label).font(TYPE_MICRO).color(pal.search_violet)),
+        )
+}
+
+fn apply_repo_drag(st: &mut AppState, host_id: &str, repo_root: &str, d: &mut Drag, tx: &mut Tx) {
     let key = (host_id.to_string(), repo_root.to_string());
     match d.phase {
         Phase::Down => {
             d.data_xy = st.repo_offsets.get(&key).copied().unwrap_or([0.0, 0.0]);
         }
         Phase::Move => {
-            let scale = st.active_zoom().scale().max(0.25);
+            if d.dx.hypot(d.dy) < 3.0
+                && d.data_xy == st.repo_offsets.get(&key).copied().unwrap_or([0.0, 0.0])
+            {
+                return;
+            }
+            let scale = st.active_camera().scale().max(0.25);
             let next = [d.data_xy[0] + d.dx / scale, d.data_xy[1] + d.dy / scale];
             st.repo_offsets.insert(key, next);
+            tx.instant();
         }
         Phase::Up => {
             if d.cancelled {
@@ -382,6 +441,7 @@ fn apply_repo_drag(st: &mut AppState, host_id: &str, repo_root: &str, d: &mut Dr
                 } else {
                     st.repo_offsets.insert(key, d.data_xy);
                 }
+                tx.instant();
             }
         }
     }

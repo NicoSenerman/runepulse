@@ -5,24 +5,25 @@ use std::hash::{Hash, Hasher};
 
 use pulse_protocol::{AgentInfo, AgentStatus, FileNode};
 use rune::tok::motion;
-use rune::{Color, El, Tx, col, el, row, text};
-use rune_kit::zoom_pan::CanvasBounds;
-use rune_kit::{Canvas, WheelMode};
+use rune::{Color, Cursor, Drag, El, MagnifyEvent, Tx, WheelEvent, col, el, row, text};
 
 use crate::format::{
     build_display_names_capped, file_matched_id, format_compact_age, format_lines_compact,
     middle_truncate,
 };
-use crate::orbit::layout::{LabelTier, RepoPackInput, layout_orbital_stage};
+use crate::orbit::labels::{estimate_nameplate_size, place_global_labels_for_zoom};
+use crate::orbit::layout::{LabelTier, PlacedRepoWell, RepoPackInput, layout_orbital_stage};
 use crate::orbit::metrics::{BLOAT_WARN_LINES, action_heat_rgb, compute_heat, is_contested};
 use crate::orbit::nodes::{
     build_equatorial_nameplate, build_file_orb_node, build_orbit_agent_beacon,
     build_plate_leader_tick,
 };
-use crate::orbit::well::{add_repo_well_layer, build_agent_tether, build_clone_chord};
+use crate::orbit::well::{
+    add_repo_well_layer, build_agent_tether, build_clone_chord, build_clone_midpoint_pill,
+};
 use crate::shaders::CurveMode;
 use crate::state::selectors::{partition_host_repos, resolve_tether_target};
-use crate::state::{AppState, HostRuntime, SelectedHost, StageFilter};
+use crate::state::{AppState, HostRuntime, StageFilter};
 use crate::theme::{TYPE_HUD, TYPE_MICRO, TYPE_MONO, TYPE_REPO};
 use crate::views::agent_chip::build_agent_chip;
 use crate::views::stage::StageRenderCtx;
@@ -153,44 +154,95 @@ pub fn build_orbital_constellation(
         ctx.now,
     );
 
-    // Apply per-repo user drag offsets cleanly as a rigid body so cores + nodes move together.
+    let host_id = h.config.id.clone();
+    let has_offsets = ctx.s.repo_offsets.keys().any(|(hid, _)| hid == &host_id);
+    let cam = &h.camera;
+    if !ctx.in_all_zone {
+        cam.set_viewport([ctx.stage_w, canvas_avail_h]);
+    }
+    let zoom_scale = if ctx.in_all_zone { 1.0 } else { cam.scale() };
+    let camera_active = !ctx.in_all_zone && (!cam.is_default() || has_offsets);
+
+    // Apply per-repo user drag offsets in world space so cores + nodes move as a rigid body.
     for well in &mut placed_wells {
         if let Some(&[dx, dy]) = ctx
             .s
             .repo_offsets
-            .get(&(h.config.id.clone(), well.root.clone()))
+            .get(&(host_id.clone(), well.root.clone()))
             && (dx.abs() > 0.01 || dy.abs() > 0.01)
         {
-            well.cx += dx;
-            well.cy += dy;
-            well.crest_x += dx;
-            well.crest_y += dy;
-            for orb in &mut well.orbs {
-                orb.cx += dx;
-                orb.cy += dy;
-                orb.label_x += dx;
-                orb.label_y += dy;
-            }
-            for beacon in &mut well.beacons {
-                beacon.x += dx;
-                beacon.y += dy;
-            }
-            for sec in &mut well.sectors {
-                sec.x += dx;
-                sec.y += dy;
-            }
+            offset_well(well, dx, dy);
         }
     }
 
-    let host_id = h.config.id.clone();
+    // Semantic zoom projection: spread world positions & membranes by `scale`, grow orbs
+    // sub-linearly so dense clusters physically bloom open, relax filename truncation, and
+    // re-solve collision-proof nameplates in crisp 1x screen space so hidden labels appear!
+    let active_display_names = if !ctx.in_all_zone && (zoom_scale >= 1.22 || zoom_scale <= 0.78) {
+        let zoomed_chars = if zoom_scale >= 1.75 {
+            58
+        } else if zoom_scale >= 1.22 {
+            44
+        } else {
+            (max_name_chars * 3 / 4).max(16)
+        };
+        Some(build_display_names_capped(
+            visible_files,
+            false,
+            zoomed_chars,
+        ))
+    } else {
+        None
+    };
+    let render_names = active_display_names.as_ref().unwrap_or(&display_names);
+
+    if camera_active {
+        project_wells_for_camera(
+            &mut placed_wells,
+            cam,
+            &file_by_path,
+            render_names,
+            ctx.stage_w,
+            canvas_avail_h,
+            focused_root.is_some(),
+        );
+    }
+
+    let view_h = if ctx.in_all_zone {
+        canvas_h
+    } else {
+        canvas_avail_h
+    };
+    let cull_pad = 160.0;
+    let in_view_pt = |x: f32, y: f32, pad: f32| -> bool {
+        if ctx.in_all_zone {
+            return true;
+        }
+        x >= -pad && x <= ctx.stage_w + pad && y >= -pad && y <= view_h + pad
+    };
+
+    let allow_well_drag =
+        !ctx.in_all_zone && zoom_scale <= 1.05 && canvas_h <= canvas_avail_h + 2.0;
+
     let mut canvas = el()
         .key(format!("orbital-canvas-{host_id}"))
         .w(ctx.stage_w)
-        .h(canvas_h);
+        .h(view_h);
 
     // Layer 1: Repo Gravity Wells + Floating Crests
     for (well, bucket) in placed_wells.iter().zip(primary_repos.iter()) {
-        canvas = add_repo_well_layer(canvas, ctx, h, well, bucket, focused_root.is_some());
+        if !in_view_pt(well.cx, well.cy, well.radius + 80.0) {
+            continue;
+        }
+        canvas = add_repo_well_layer(
+            canvas,
+            ctx,
+            h,
+            well,
+            bucket,
+            focused_root.is_some(),
+            allow_well_drag,
+        );
     }
 
     // Layer 2a: Harmonic Violet Clone Chords between twin / duplicated files inside each well
@@ -206,6 +258,11 @@ pub fn build_orbital_constellation(
                 let Some(peer_orb) = orb_by_path.get(link.peer_path.as_str()) else {
                     continue;
                 };
+                if !in_view_pt(orb.cx, orb.cy, cull_pad)
+                    && !in_view_pt(peer_orb.cx, peer_orb.cy, cull_pad)
+                {
+                    continue;
+                }
                 let key = if orb.path <= peer_orb.path {
                     (orb.path.as_str(), peer_orb.path.as_str())
                 } else {
@@ -219,10 +276,10 @@ pub fn build_orbital_constellation(
                 });
                 let intensity = if hovered_pair {
                     1.0
-                } else if ctx.s.spotlight_away {
+                } else if ctx.s.spotlight_away || zoom_scale >= 1.25 {
                     0.85
                 } else {
-                    0.56
+                    0.58
                 };
                 canvas = canvas.child(build_clone_chord(
                     &host_id,
@@ -232,6 +289,17 @@ pub fn build_orbital_constellation(
                     pal.purple_rgb,
                     intensity,
                 ));
+                if hovered_pair || zoom_scale >= 1.30 {
+                    canvas = canvas.child(build_clone_midpoint_pill(
+                        &host_id,
+                        orb,
+                        peer_orb,
+                        well,
+                        link.shared_lines,
+                        link.is_stem_twin,
+                        pal,
+                    ));
+                }
             }
         }
     }
@@ -260,6 +328,11 @@ pub fn build_orbital_constellation(
             }
 
             for target in targets {
+                if !in_view_pt(beacon.x, beacon.y, cull_pad)
+                    && !in_view_pt(target.cx, target.cy, cull_pad)
+                {
+                    continue;
+                }
                 let is_active_target = agent.active_path.as_deref() == Some(target.path.as_str());
                 let ag_hovered = ctx
                     .s
@@ -323,6 +396,9 @@ pub fn build_orbital_constellation(
     // Layer 3: Mass-Scaled Volumetric File Orbs + Displaced Nameplate Leader Ticks
     for well in &placed_wells {
         for orb in &well.orbs {
+            if !in_view_pt(orb.cx, orb.cy, orb.r + 48.0) {
+                continue;
+            }
             if let Some(file) = file_by_path.get(orb.path.as_str()) {
                 canvas = canvas.child(build_file_orb_node(ctx, &host_id, file, orb));
                 if let Some(tick) = build_plate_leader_tick(ctx, &host_id, file, orb) {
@@ -347,13 +423,17 @@ pub fn build_orbital_constellation(
             let inspected_docked = ctx.is_docked
                 && ctx.inspected_id == Some(file_matched_id(&host_id, &file.path).as_str());
             if hovered || inspected_docked {
-                promoted_plates.push((file, orb));
+                if in_view_pt(orb.cx, orb.cy, 220.0) {
+                    promoted_plates.push((file, orb));
+                }
                 continue;
             }
-            if orb.label_tier == LabelTier::HoverOnly {
+            if orb.label_tier == LabelTier::HoverOnly
+                || !in_view_pt(orb.label_x, orb.label_y, 200.0)
+            {
                 continue;
             }
-            let label = display_names
+            let label = render_names
                 .get(&file.path)
                 .map(String::as_str)
                 .unwrap_or(&file.filename);
@@ -366,6 +446,9 @@ pub fn build_orbital_constellation(
     // Layer 5: Orbiting Agent Beacons
     for well in &placed_wells {
         for beacon in &well.beacons {
+            if !in_view_pt(beacon.x, beacon.y, beacon.w) {
+                continue;
+            }
             if let Some(agent) = agent_by_id.get(beacon.agent_id.as_str()) {
                 canvas = canvas.child(build_orbit_agent_beacon(ctx, h, agent, beacon));
             }
@@ -374,7 +457,7 @@ pub fn build_orbital_constellation(
 
     // Layer 6: Promoted Hovered / Docked-Inspected Nameplate on top of everything
     for (file, orb) in promoted_plates {
-        let label = display_names
+        let label = render_names
             .get(&file.path)
             .map(String::as_str)
             .unwrap_or(&file.filename);
@@ -426,41 +509,39 @@ pub fn build_orbital_constellation(
         page = page.child(strip);
     }
 
-    // Always mount rune_kit::Canvas on single-host Orbital view (portrait, laptop, wide, docked,
-    // and tall multi-repo stacks): plain wheel zooms around cursor, drag empty space pans,
-    // double-click / `0` resets zoom & custom repo offsets.
+    // Interactive semantic spatial stage on single-host Orbital view:
+    // - Wheel / pinch zooms organically around cursor while keeping HUD text crisp at 1x,
+    //   blooming orbs apart and unmasking hidden labels & clone similarity pills.
+    // - Drag empty space (or well interior when zoomed) pans 1:1; double-click or `0` glides home.
     let stage_body = if !ctx.in_all_zone {
-        let zoom_ref = match ctx.s.selected_host {
-            SelectedHost::One(idx) => ctx
-                .s
-                .hosts
-                .get(idx)
-                .map(|hr| &hr.zoom)
-                .unwrap_or(&ctx.s.all_zoom),
-            SelectedHost::All => &ctx.s.all_zoom,
+        let scale_pct = (zoom_scale * 100.0).round() as i32;
+        let dirty = !cam.is_default() || has_offsets;
+        let pan_cursor = if cam.is_dragging() {
+            Cursor::Grabbing
+        } else if !cam.is_default() || canvas_h > canvas_avail_h + 2.0 {
+            Cursor::Grab
+        } else {
+            Cursor::Default
         };
-        let scale_pct = (zoom_ref.scale() * 100.0).round() as i32;
-        let has_offsets = ctx.s.repo_offsets.keys().any(|(hid, _)| hid == &host_id);
-        let zoom_canvas = Canvas::new(
-            |st: &mut AppState| st.active_zoom_mut(),
-            [ctx.stage_w, canvas_h],
-            canvas,
-        )
-        .key(format!("zoom-canvas-{host_id}"))
-        .bounds(CanvasBounds::Unbounded)
-        .wheel_mode(WheelMode::Zoom)
-        .min_scale(0.35)
-        .max_scale(3.5)
-        .build(zoom_ref, [ctx.stage_w, canvas_avail_h])
-        .w(ctx.stage_w)
-        .h(canvas_avail_h);
-
-        let zoom_hud = build_zoom_controls(pal, scale_pct, !zoom_ref.fitted() || has_offsets);
+        let zoom_hud = build_zoom_controls(pal, scale_pct, dirty);
         el().key(format!("zoom-stage-wrap-{host_id}"))
             .w(ctx.stage_w)
             .h(canvas_avail_h)
             .clip_soft(0.0)
-            .child(zoom_canvas)
+            .fill(Color::TRANSPARENT)
+            .cursor(pan_cursor)
+            .on_wheel(|st: &mut AppState, ev: WheelEvent, tx: &mut Tx| {
+                st.active_camera_mut().handle_wheel(ev, tx)
+            })
+            .on_magnify(|st: &mut AppState, ev: MagnifyEvent, tx: &mut Tx| {
+                st.active_camera_mut().handle_magnify(ev, tx)
+            })
+            .on_drag(|st: &mut AppState, d: &mut Drag, tx: &mut Tx| {
+                if st.active_camera_mut().handle_drag(d, tx) {
+                    st.reset_active_zoom(tx);
+                }
+            })
+            .child(canvas)
             .child(
                 el().key(format!("zoom-hud-pos-{host_id}"))
                     .absolute(
@@ -644,6 +725,95 @@ fn cached_orbital_layout(
         map.insert(host_id.to_string(), (key, wells.clone(), ch));
         (wells, ch)
     })
+}
+
+fn offset_well(well: &mut PlacedRepoWell, dx: f32, dy: f32) {
+    well.cx += dx;
+    well.cy += dy;
+    well.crest_x += dx;
+    well.crest_y += dy;
+    for orb in &mut well.orbs {
+        orb.cx += dx;
+        orb.cy += dy;
+        orb.label_x += dx;
+        orb.label_y += dy;
+    }
+    for beacon in &mut well.beacons {
+        beacon.x += dx;
+        beacon.y += dy;
+    }
+    for sec in &mut well.sectors {
+        sec.x += dx;
+        sec.y += dy;
+    }
+}
+
+fn project_wells_for_camera(
+    wells: &mut [PlacedRepoWell],
+    cam: &crate::orbit::camera::OrbitCamera,
+    file_by_path: &HashMap<&str, &FileNode>,
+    display_names: &HashMap<String, String>,
+    stage_w: f32,
+    stage_h: f32,
+    is_focused: bool,
+) {
+    let scale = cam.scale();
+    let orb_r_scale = cam.orb_radius_scale();
+    for well in wells.iter_mut() {
+        let [sx, sy] = cam.project([well.cx, well.cy]);
+        well.cx = sx;
+        well.cy = sy;
+        well.radius = (well.radius * scale).clamp(64.0, 2400.0);
+
+        // Keep repo crest anchored to top rim of well, gently pinned at top viewport edge
+        // when zoomed deep inside a well so repo identity & drag handle stay reachable.
+        let mut crest_x = well.cx - well.crest_w * 0.5;
+        let mut crest_y = well.cy - well.radius - well.crest_h - 6.0;
+        let well_visible_v = well.cy + well.radius > 78.0 && well.cy - well.radius < stage_h - 36.0;
+        let well_visible_h = well.cx + well.radius > 36.0 && well.cx - well.radius < stage_w - 36.0;
+        if well_visible_v && well_visible_h && crest_y < 8.0 {
+            crest_y = 8.0;
+            crest_x = crest_x.clamp(8.0, (stage_w - well.crest_w - 8.0).max(8.0));
+        }
+        well.crest_x = crest_x;
+        well.crest_y = crest_y;
+
+        for orb in &mut well.orbs {
+            let [ox, oy] = cam.project([orb.cx, orb.cy]);
+            orb.cx = ox;
+            orb.cy = oy;
+            orb.r = (orb.r * orb_r_scale).clamp(6.0, 68.0);
+            if let Some(f) = file_by_path.get(orb.path.as_str()) {
+                let label = display_names
+                    .get(&f.path)
+                    .map(String::as_str)
+                    .unwrap_or(&f.filename);
+                let target_tier = if scale >= 1.25 && orb.is_mutation {
+                    LabelTier::Full
+                } else if scale < 0.74 || orb.label_tier == LabelTier::HoverOnly {
+                    LabelTier::Compact
+                } else {
+                    orb.label_tier
+                };
+                let (lw, lh) =
+                    estimate_nameplate_size(f, label, target_tier, orb.is_mutation, stage_w);
+                orb.label_w = lw;
+                orb.label_h = lh;
+            }
+        }
+        for beacon in &mut well.beacons {
+            let [bx, by] = cam.project([beacon.x, beacon.y]);
+            beacon.x = bx;
+            beacon.y = by;
+        }
+        for sec in &mut well.sectors {
+            let [tx, ty] = cam.project([sec.x, sec.y]);
+            sec.x = tx;
+            sec.y = ty;
+        }
+    }
+
+    place_global_labels_for_zoom(wells, stage_w, stage_h, is_focused, scale);
 }
 
 fn build_zoom_controls(pal: &crate::theme::Palette, scale_pct: i32, dirty: bool) -> El {
