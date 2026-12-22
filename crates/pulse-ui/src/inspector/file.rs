@@ -181,7 +181,7 @@ pub fn build_file_inspector_card(
         let pid_h = owner.pane_id.clone();
         controls = controls.child(accent_btn(
             "insp-herdr",
-            "Herdr (H)",
+            "Terminal (H)",
             pal.edit_amber,
             pal,
             move |st: &mut AppState| {

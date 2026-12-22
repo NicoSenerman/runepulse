@@ -51,7 +51,7 @@ pub fn build_agent_popover_card(
     if can_focus {
         header = header.child(accent_btn(
             "agent-focus-herdr",
-            "Focus in Herdr (H)",
+            "Focus Terminal (H)",
             pal.edit_amber,
             pal,
             move |st: &mut AppState| {

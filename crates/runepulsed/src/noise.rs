@@ -80,7 +80,7 @@ pub fn is_hard_noise_filename(name: &str) -> bool {
         return true;
     }
     let lower = name.to_ascii_lowercase();
-    if lower.ends_with('~')
+    lower.ends_with('~')
         || lower.ends_with(".swp")
         || lower.ends_with(".swo")
         || lower.ends_with(".swn")
@@ -124,10 +124,6 @@ pub fn is_hard_noise_filename(name: &str) -> bool {
         || lower.ends_with(".profraw")
         || lower.ends_with(".gcda")
         || lower.ends_with(".gcno")
-    {
-        return true;
-    }
-    false
 }
 
 /// Detects extensionless >=32-char lowercase hex CAS blob names (e.g. R2/Miniflare blobs).

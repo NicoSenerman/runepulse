@@ -41,7 +41,7 @@ out = {
     "terminal_id": os.environ.get("HC_TERMINAL_ID"),
     "pane_id": os.environ.get("HERDR_PANE_ID"),
     "session_id": ev.get("session_id"),
-    "harness": "claude",
+    "harness": os.environ.get("RUNEPULSE_HARNESS", "agent"),
     "action": action,
     "path": path,
     "summary": f"{tool} {os.path.basename(path)}" if path else tool,

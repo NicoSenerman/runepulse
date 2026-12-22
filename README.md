@@ -1,16 +1,12 @@
-
-
-https://github.com/user-attachments/assets/0279294a-f53e-4778-81a2-17d76ac6b3f5
-
-
-
 # Runepulse
 
 **Everyone builds dashboards to watch agents. Runepulse puts your codebase at the center.**
 
+https://github.com/user-attachments/assets/0279294a-f53e-4778-81a2-17d76ac6b3f5
+
 Terminal grids, chat streams, and token dashboards watch the *workers* — once you run 3–6 agents in parallel, scrolling green logs won't tell you when your architecture is rotting. Git worktrees isolate write races, not 800-line monoliths, copy-pasted duplicates, skipped tests, or an agent burning tokens in an `A→B→A` revert loop.
 
-Runepulse flips the axis: your **files and repositories** sit at the center of a GPU-rendered spatial radar built in Rust on [`anomalyco/rune`](https://github.com/anomalyco/rune), while agents appear as live energy beams acting on them. It works from real filesystem + git telemetry across local and remote dev machines (harness-agnostic — Claude Code, Codex, OpenCode, Cursor, Pi, Aider), surfaces structural drift the moment it happens, and lets you inspect diffs or copy a steering nudge in one keystroke.
+Runepulse flips the axis: your **files and repositories** sit at the center of a GPU-rendered spatial radar built in Rust on [`anomalyco/rune`](https://github.com/anomalyco/rune), while agents appear as live energy beams acting on them. It works from real filesystem + git telemetry across local and remote dev machines (harness-agnostic — Codex, OpenCode, Cursor, Pi, Aider, or any tool-calling agent), surfaces structural drift the moment it happens, and lets you inspect diffs or copy a steering nudge in one keystroke.
 
 ![Runepulse orbital radar](docs/preview.png)
 
@@ -72,7 +68,7 @@ Reference the same token in `~/.config/runepulse/hosts.toml` via `bearer_token_e
 
 Runepulse works purely from filesystem watching + git metadata, and gets richer (live agent beacons, beams, bash failure streaks, blocked-input alerts) when paired with hooks:
 
-- **Generic Unix socket (`NDJSON`):** Emit `HookEvent` JSON lines to `$XDG_RUNTIME_DIR/runepulse.sock` (or `/tmp/runepulse-$USER.sock`, override with `RUNEPULSE_SOCK`). See [`hooks/claude-hook.sh`](hooks/claude-hook.sh) for a ready-to-adapt hook script.
+- **Generic Unix socket (`NDJSON`):** Emit `HookEvent` JSON lines to `$XDG_RUNTIME_DIR/runepulse.sock` (or `/tmp/runepulse-$USER.sock`, override with `RUNEPULSE_SOCK`). See [`hooks/agent-hook.sh`](hooks/agent-hook.sh) for a ready-to-adapt hook script.
 - **Editor (`Z`):** Opens the inspected file (or `ssh://<host>/path:line` for remote hosts) using `$RUNEPULSE_EDITOR`, `$RUNEPULSE_ZED_BIN`, `zeditor`, or `zed`.
 - **Theme:** Monokai Pro (6 variants × Dark/Light, `V` / `T`), optionally persisted in `~/.config/runepulse/theme.toml`.
 - **Systemd user service:** See [`systemd/runepulsed.service`](systemd/runepulsed.service).
