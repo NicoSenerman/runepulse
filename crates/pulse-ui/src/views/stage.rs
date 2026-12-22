@@ -25,6 +25,7 @@ pub struct StageRenderCtx<'a> {
     pub is_docked: bool,
     pub in_all_zone: bool,
     pub animate_gpu: bool,
+    pub reduced_motion: bool,
 }
 
 pub fn build_stage(
@@ -62,6 +63,7 @@ pub fn build_stage(
         is_docked,
         in_all_zone: false,
         animate_gpu: !reduced_motion && !s.frozen,
+        reduced_motion,
     };
 
     let inner = match s.selected_host {

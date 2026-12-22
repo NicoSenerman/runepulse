@@ -8,7 +8,7 @@ use crate::format::middle_truncate;
 use super::labels::{
     estimate_nameplate_size, orb_label_priority, place_global_labels, well_label_budget,
 };
-use super::metrics::{bloat_tier, compute_heat, is_mutation_file, orb_mass_radius};
+use super::metrics::{compute_heat, effective_bloat_tier, is_mutation_file, orb_mass_radius};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LabelTier {
@@ -222,12 +222,12 @@ fn pack_repo_orbs(
                 .map(String::as_str)
                 .unwrap_or(&f.filename);
             let hm = compute_heat(f, now_ms);
-            let tier =
-                if !is_mut || (count >= 6 && hm.heat < 0.62 && bloat_tier(f.line_count) < 1.5) {
-                    LabelTier::Compact
-                } else {
-                    LabelTier::Full
-                };
+            let tier = if !is_mut || (count >= 6 && hm.heat < 0.62 && effective_bloat_tier(f) < 1.5)
+            {
+                LabelTier::Compact
+            } else {
+                LabelTier::Full
+            };
             let (lw, lh) = estimate_nameplate_size(f, label, tier, is_mut, stage_w);
             let priority = orb_label_priority(f, is_mut, now_ms);
             local_orbs.push(PlacedOrb {
@@ -368,7 +368,9 @@ fn pack_repo_orbs(
         let start_ang = PI * 0.5 - arc_span * 0.5;
         for (i, f) in rim_reads.iter().enumerate() {
             let ang = if read_count == 1 {
-                PI * 0.5
+                // Place lone rim read at ~4 o'clock so it never hangs straight down into
+                // the next stacked repo's crest on portrait monitors.
+                PI * 0.34
             } else {
                 start_ang + (i as f32 / (read_count - 1) as f32) * arc_span
             };
@@ -442,15 +444,19 @@ fn pack_repo_wells(
     }
 
     if vertical_mode {
-        let gap_y = 76.0;
+        let gap_y = 108.0;
         let mut centers = Vec::with_capacity(n);
         let mut y = 0.0f32;
         for (i, w) in local_wells.iter().enumerate() {
             if i > 0 {
                 y += local_wells[i - 1].radius + w.radius + gap_y;
             }
-            let slack = ((stage_w * 0.5) - w.radius - 42.0).clamp(0.0, 18.0);
-            let stagger = if i % 2 == 0 { -slack } else { slack };
+            let stagger = if stage_w < 780.0 {
+                0.0
+            } else {
+                let slack = ((stage_w * 0.5) - w.radius - 42.0).clamp(0.0, 18.0);
+                if i % 2 == 0 { -slack } else { slack }
+            };
             centers.push((stagger, y));
         }
         return (centers, true);
@@ -546,8 +552,8 @@ fn auto_frame_wells(
     for (w, &(cx, cy)) in local_wells.iter().zip(well_centers.iter()) {
         min_x = min_x.min(cx - w.radius - 32.0);
         max_x = max_x.max(cx + w.radius + 32.0);
-        min_y = min_y.min(cy - w.radius - 52.0);
-        max_y = max_y.max(cy + w.radius + 36.0);
+        min_y = min_y.min(cy - w.radius - 60.0);
+        max_y = max_y.max(cy + w.radius + 40.0);
     }
 
     let raw_w = (max_x - min_x).max(200.0);
@@ -645,8 +651,8 @@ fn auto_frame_wells(
                 middle_truncate(&sec.label, max_sec_chars),
                 sec.count
             );
-            let tick_w = ((display.chars().count() as f32) * 7.4 + 14.0)
-                .clamp(80.0, (stage_w - 20.0).max(80.0));
+            let tick_w = ((display.chars().count() as f32) * 8.6 + 20.0)
+                .clamp(86.0, (stage_w - 20.0).max(86.0));
             let half_w = tick_w * 0.5 + 8.0;
             let min_y = crest_y + crest_h + 14.0;
             let max_y = (canvas_h - 16.0).max(min_y);
@@ -673,10 +679,10 @@ fn auto_frame_wells(
                     continue;
                 }
                 let hits_sector = sectors.iter().any(|s| {
-                    sx - tick_w * 0.5 < s.x + s.w * 0.5 + 8.0
-                        && sx + tick_w * 0.5 > s.x - s.w * 0.5 - 8.0
-                        && sy - 9.0 < s.y + 12.0
-                        && sy + 9.0 > s.y - 12.0
+                    sx - tick_w * 0.5 < s.x + s.w * 0.5 + 14.0
+                        && sx + tick_w * 0.5 > s.x - s.w * 0.5 - 14.0
+                        && sy - 9.0 < s.y + 14.0
+                        && sy + 9.0 > s.y - 14.0
                 });
                 if !hits_sector {
                     chosen = Some((sx, sy));
@@ -734,11 +740,11 @@ fn compute_crest_rect(
     let approx_w = (repo_name.chars().count().min(22) as f32 * 9.8
         + branch_px
         + if bloated_count > 0 { 96.0 } else { 0.0 }
-        + 218.0)
-        .clamp(210.0, max_crest_w);
+        + 232.0)
+        .clamp(220.0, max_crest_w);
     let crest_h = 34.0;
     let crest_x = (wcx - approx_w * 0.5).clamp(10.0, (stage_w - approx_w - 10.0).max(10.0));
-    let crest_y = (wcy - wr - 24.0).max(8.0);
+    let crest_y = (wcy - wr - crest_h - 8.0).max(8.0);
     (crest_x, crest_y, approx_w, crest_h)
 }
 

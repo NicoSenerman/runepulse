@@ -42,6 +42,8 @@ pub struct RepoMembraneUniforms {
     pub heat: f32,
     pub active: bool,
     pub blocked: bool,
+    pub grabbed: bool,
+    pub stretch: [f32; 2],
     pub tint_rgb: [f32; 3],
     pub animate: bool,
 }
@@ -65,6 +67,9 @@ impl RepoMembraneUniforms {
             .uniform_f32(pal.yellow_rgb[0])
             .uniform_f32(pal.yellow_rgb[1])
             .uniform_f32(pal.yellow_rgb[2])
+            .uniform_f32(if self.grabbed { 1.0 } else { 0.0 })
+            .uniform_f32(self.stretch[0])
+            .uniform_f32(self.stretch[1])
             .clock(self.animate)
     }
 }

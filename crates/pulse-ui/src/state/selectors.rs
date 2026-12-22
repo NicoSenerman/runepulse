@@ -4,7 +4,8 @@ use pulse_protocol::{AgentInfo, AgentStatus, FileNode, RepoInfo, TimelineEvent};
 
 use crate::orbit::layout::{PlacedOrb, PlacedRepoWell};
 use crate::orbit::metrics::{
-    BLOAT_WARN_LINES, crossed_threshold, file_ttl_ms, is_contested, is_mutation_file,
+    BLOAT_WARN_LINES, crossed_threshold, file_ttl_ms, is_bloated_alarm, is_contested,
+    is_generated_or_lockfile, is_mutation_file,
 };
 
 use super::{
@@ -123,7 +124,10 @@ pub fn filter_live_files<'a>(s: &AppState, h: &'a HostRuntime, now: u64) -> Vec<
         .filter(|f| match s.filter {
             StageFilter::All => true,
             StageFilter::EditsOnly => is_mutation_file(f),
-            StageFilter::LargeFiles => f.line_count.is_some_and(|n| n >= BLOAT_WARN_LINES),
+            StageFilter::LargeFiles => {
+                !is_generated_or_lockfile(&f.filename)
+                    && f.line_count.is_some_and(|n| n >= BLOAT_WARN_LINES)
+            }
         })
         .collect()
 }
@@ -131,10 +135,7 @@ pub fn filter_live_files<'a>(s: &AppState, h: &'a HostRuntime, now: u64) -> Vec<
 pub fn compute_host_summary(s: &AppState, h: &HostRuntime, now: u64) -> HostSummary {
     let live = filter_live_files(s, h, now);
     let edits = live.iter().filter(|f| is_mutation_file(f)).count();
-    let bloated = live
-        .iter()
-        .filter(|f| f.line_count.is_some_and(|n| n >= BLOAT_WARN_LINES))
-        .count();
+    let bloated = live.iter().filter(|f| is_bloated_alarm(f)).count();
     HostSummary {
         edits,
         reads: live.len().saturating_sub(edits),

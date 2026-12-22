@@ -45,9 +45,48 @@ pub fn effective_display_action(file: &FileNode) -> PulseAction {
     file.last_action
 }
 
+/// True for dependency lockfiles and generated/minified artifacts that should never trigger
+/// monolith bloat alarms or giant mass orbs.
+pub fn is_generated_or_lockfile(filename: &str) -> bool {
+    let lower = filename.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "uv.lock"
+            | "cargo.lock"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "bun.lock"
+            | "bun.lockb"
+            | "poetry.lock"
+            | "pdm.lock"
+            | "pipfile.lock"
+            | "composer.lock"
+            | "gemfile.lock"
+            | "mix.lock"
+            | "flake.lock"
+            | "go.sum"
+            | "pubspec.lock"
+            | "packages.lock.json"
+            | "podfile.lock"
+            | "package.resolved"
+    ) || lower.ends_with(".lock")
+        || lower.ends_with(".min.js")
+        || lower.ends_with(".min.css")
+        || lower.ends_with(".bundle.js")
+        || lower.ends_with(".snap")
+        || lower.ends_with(".pb.go")
+        || lower.ends_with(".generated.ts")
+        || lower.ends_with(".g.dart")
+}
+
 /// Orb radius logarithmically scaled from `line_count` (architectural mass):
 /// `<=80L` ~ 26px, `250L` ~ 34px, `400L` ~ 39px, `800L` ~ 46px, `3700L` ~ 58px.
+/// Lockfiles and generated artifacts stay capped at a calm compact radius.
 pub fn orb_mass_radius(file: &FileNode) -> f32 {
+    if is_generated_or_lockfile(&file.filename) {
+        return 24.0;
+    }
     let lc = file.line_count.unwrap_or(120).max(40) as f32;
     let r = 25.0 + 16.5 * (lc.log10() - 1.60).max(0.0);
     r.clamp(25.0, 60.0)
@@ -59,6 +98,19 @@ pub fn bloat_tier(line_count: Option<u32>) -> f32 {
         Some(lc) if lc >= BLOAT_WARN_LINES => 1.0,
         _ => 0.0,
     }
+}
+
+/// Architectural bloat tier for UI alarms: only mutated, non-generated/non-lockfile source files
+/// fire 400L+/800L+ monolith rings and crest counters.
+pub fn effective_bloat_tier(file: &FileNode) -> f32 {
+    if !is_mutation_file(file) || is_generated_or_lockfile(&file.filename) {
+        return 0.0;
+    }
+    bloat_tier(file.line_count)
+}
+
+pub fn is_bloated_alarm(file: &FileNode) -> bool {
+    effective_bloat_tier(file) >= 0.5
 }
 
 /// Net line change since session start (`line_count - baseline_line_count`).
@@ -90,8 +142,11 @@ pub fn growth_norm(file: &FileNode) -> f32 {
     }
 }
 
-/// Returns `Some(800)` or `Some(400)` if the file crossed a monolith threshold *during this session*.
+/// Returns `Some(800)` or `Some(400)` if a mutated source file crossed a monolith threshold *during this session*.
 pub fn crossed_threshold(file: &FileNode) -> Option<u32> {
+    if !is_mutation_file(file) || is_generated_or_lockfile(&file.filename) {
+        return None;
+    }
     let cur = file.line_count?;
     let base = file.baseline_line_count?;
     if base < BLOAT_HIGH_LINES && cur >= BLOAT_HIGH_LINES {
@@ -242,5 +297,16 @@ mod tests {
             effective_display_action(&edited_then_read),
             PulseAction::Edit
         );
+
+        let mut lockfile = edit.clone();
+        lockfile.filename = "uv.lock".into();
+        lockfile.line_count = Some(1625);
+        assert!(is_generated_or_lockfile(&lockfile.filename));
+        assert_eq!(effective_bloat_tier(&lockfile), 0.0);
+        assert!(!is_bloated_alarm(&lockfile));
+        assert!(orb_mass_radius(&lockfile) <= 25.0);
+
+        assert_eq!(effective_bloat_tier(&read), 0.0);
+        assert!(is_bloated_alarm(&edit));
     }
 }

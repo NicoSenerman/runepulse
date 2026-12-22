@@ -18,6 +18,7 @@ pub struct OrbitCamera {
     scale: f32,
     pan: [f32; 2],
     viewport: Cell<[f32; 2]>,
+    content_h: Cell<f32>,
     dragging: bool,
     drag_moved: bool,
     drag_origin_pan: [f32; 2],
@@ -35,6 +36,7 @@ impl OrbitCamera {
             scale: 1.0,
             pan: [0.0, 0.0],
             viewport: Cell::new([1280.0, 720.0]),
+            content_h: Cell::new(720.0),
             dragging: false,
             drag_moved: false,
             drag_origin_pan: [0.0, 0.0],
@@ -60,6 +62,12 @@ impl OrbitCamera {
     pub fn set_viewport(&self, vp: [f32; 2]) {
         if vp[0].is_finite() && vp[1].is_finite() && vp[0] > 1.0 && vp[1] > 1.0 {
             self.viewport.set(vp);
+        }
+    }
+
+    pub fn set_content_height(&self, h: f32) {
+        if h.is_finite() && h > 1.0 {
+            self.content_h.set(h);
         }
     }
 
@@ -127,8 +135,9 @@ impl OrbitCamera {
 
     /// Handles mouse wheel / trackpad scroll:
     /// - Two-finger touch pan or Shift/Alt+wheel pans 1:1.
-    /// - Plain wheel or Ctrl/Cmd+wheel zooms around cursor (gentle progressive step on mouse
-    ///   wheel with organic spring glide; continuous 1:1 tracking on precise trackpads).
+    /// - On overflowing portrait/vertical stacks at 100% zoom, plain wheel scrolls vertically
+    ///   through the stack (while Ctrl/Cmd+wheel or trackpad pinch zooms anytime).
+    /// - Otherwise, plain wheel or Ctrl/Cmd+wheel zooms around cursor.
     pub fn handle_wheel(&mut self, ev: WheelEvent, tx: &mut Tx) -> bool {
         let pan_gesture = ev.touch || ev.mods.shift || ev.mods.alt;
         if pan_gesture {
@@ -146,6 +155,27 @@ impl OrbitCamera {
         let dy = ev.unrouted_dy.unwrap_or(ev.dy);
         if !dy.is_finite() || dy.abs() < 1e-4 {
             return false;
+        }
+
+        let overflow_y = (self.content_h.get() - self.viewport.get()[1]).max(0.0);
+        if overflow_y > 4.0
+            && (self.scale - 1.0).abs() < 0.01
+            && !ev.mods.ctrl
+            && !ev.mods.cmd
+            && !ev.mods.logo
+        {
+            let step = if ev.precise {
+                dy
+            } else if let Some(ticks) = ev.ticks.filter(|t| t.is_finite() && t.abs() > 1e-3) {
+                ticks * 68.0
+            } else {
+                dy
+            };
+            self.pan[1] = (self.pan[1] + step).clamp(-overflow_y, 0.0);
+            if ev.precise {
+                tx.instant();
+            }
+            return true;
         }
 
         let (factor, instant) = if ev.precise {

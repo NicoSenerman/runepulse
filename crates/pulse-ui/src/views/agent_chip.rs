@@ -26,11 +26,7 @@ pub fn build_agent_chip(
         status_col
     };
 
-    let sub_str = if a.subagents.is_empty() {
-        String::new()
-    } else {
-        format!(" ⑂{}", a.subagents.len())
-    };
+    let sub_count = a.subagents.len();
     let repo_hint = if show_repo_hint {
         a.repo_root
             .as_deref()
@@ -70,30 +66,32 @@ pub fn build_agent_chip(
         .as_ref()
         .is_some_and(|(hh, aa)| hh == &h.config.id && aa == &a.id);
 
+    // Full capsule silhouette + terminal prompt glyph distinguishes orbiting agent sessions
+    // immediately from squared file nameplates and repo header crests.
     let mut chip = row()
         .key(format!("agent-chip-{}-{}", h.config.id, a.id))
         .items_center()
-        .gap(6.0)
-        .px(9.0)
-        .py(4.0)
-        .radius(pal.radii.pill)
+        .gap(5.0)
+        .px(10.0)
+        .py(3.5)
+        .radius(999.0)
         .fill(if is_blocked {
-            pal.tint(pal.blocked_yellow, if pal.dark { 0.16 } else { 0.22 })
+            pal.tint(pal.blocked_yellow, if pal.dark { 0.18 } else { 0.22 })
         } else if has_err {
-            pal.tint(pal.delete_coral, if pal.dark { 0.16 } else { 0.20 })
+            pal.tint(pal.delete_coral, if pal.dark { 0.18 } else { 0.20 })
         } else if hovered {
             pal.surface_elevated
         } else {
-            pal.tint(pal.bg, if pal.dark { 0.90 } else { 0.96 })
+            pal.tint(badge_col, if pal.dark { 0.11 } else { 0.13 })
         })
         .border(
             1.0,
             if is_blocked || has_err {
-                pal.tint(badge_col, 0.72)
+                pal.tint(badge_col, 0.78)
             } else if hovered {
                 pal.accent
             } else {
-                pal.tint(badge_col, 0.36)
+                pal.tint(badge_col, 0.50)
             },
         )
         .hover_scale(1.04)
@@ -105,22 +103,25 @@ pub fn build_agent_chip(
         .on_press(move |st: &mut AppState| {
             st.open_agent_popover(hid.clone(), aid.clone());
         })
-        .child(status_dot(6.0, badge_col))
+        .child(status_dot(5.5, badge_col))
+        .child(text("❯").font(TYPE_MONO).color(pal.tint(badge_col, 0.88)))
         .child(
-            text(format!(
-                "{fitted_label}{sub_str}{repo_hint}{state_str}{drift_str}"
-            ))
-            .font(TYPE_MONO)
-            .color(if is_blocked {
-                if pal.dark { pal.blocked_yellow } else { pal.fg }
-            } else if has_err {
-                pal.delete_coral
-            } else {
-                pal.fg_dim
-            }),
+            text(format!("{fitted_label}{repo_hint}{state_str}{drift_str}"))
+                .font(TYPE_MONO)
+                .color(if is_blocked {
+                    if pal.dark { pal.blocked_yellow } else { pal.fg }
+                } else if has_err {
+                    pal.delete_coral
+                } else {
+                    pal.fg
+                }),
         );
-    if pal.radii.pill > 0.0 {
-        chip = chip.continuous_corners();
+    if sub_count > 0 {
+        chip = chip.child(
+            text(format!("⑂{sub_count}"))
+                .font(TYPE_MONO)
+                .color(pal.muted),
+        );
     }
     chip
 }

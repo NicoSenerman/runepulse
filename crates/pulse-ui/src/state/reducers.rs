@@ -253,6 +253,11 @@ impl AppState {
             self.nudge_copied_ms = None;
             nudge_expired = true;
         }
+        self.repo_drag_motion.retain(|_, m| {
+            m.dragging
+                || m.released_ms
+                    .is_some_and(|ts| now.saturating_sub(ts) < 1_200)
+        });
         if self.frozen {
             return nudge_expired;
         }

@@ -4,7 +4,7 @@ use crate::format::compact_folder_hint;
 
 use super::layout::{LabelTier, PlacedOrb, PlacedRepoWell};
 use super::metrics::{
-    bloat_tier, compute_heat, crossed_threshold, effective_display_action, is_contested,
+    compute_heat, crossed_threshold, effective_bloat_tier, effective_display_action, is_contested,
     session_line_delta,
 };
 
@@ -12,7 +12,7 @@ use super::metrics::{
 /// Contention > monoliths / threshold crossings > thrash loops > 400L+ > live <20s > clones > recent.
 pub fn orb_label_priority(file: &FileNode, is_mutation: bool, now_ms: u64) -> f32 {
     let hm = compute_heat(file, now_ms);
-    let bt = bloat_tier(file.line_count);
+    let bt = effective_bloat_tier(file);
     let mut score = hm.heat * 60.0;
     if is_mutation {
         score += 80.0;
@@ -79,8 +79,6 @@ pub fn estimate_nameplate_size(
     let eff = effective_display_action(file);
     let tag_px = if matches!(eff, PulseAction::Create | PulseAction::Delete) {
         48.0
-    } else if !is_mutation {
-        46.0
     } else {
         0.0
     };

@@ -105,6 +105,17 @@ impl HostRuntime {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RepoDragMotion {
+    pub dragging: bool,
+    /// True once pointer drag exceeded the 3px deadzone (separates clicks from drags).
+    pub moved: bool,
+    /// Smoothed screen-space pointer velocity in logical points/sec.
+    pub vel: [f32; 2],
+    /// Release timestamp so bouncy orb settle springs stay active until settled.
+    pub released_ms: Option<u64>,
+}
+
 pub struct AppState {
     pub hosts: Vec<HostRuntime>,
     pub all_camera: OrbitCamera,
@@ -122,6 +133,8 @@ pub struct AppState {
     pub focused_repo: Option<(String, String)>,
     /// Per-repo manual drag offsets `(host_id, repo_root) -> [dx, dy]` in canvas world points.
     pub repo_offsets: HashMap<(String, String), [f32; 2]>,
+    /// Live drag velocity & post-release wobble state for jelly bubble physics.
+    pub repo_drag_motion: HashMap<(String, String), RepoDragMotion>,
     pub help_open: bool,
     pub spotlight_away: bool,
     pub last_interaction_ms: u64,
@@ -168,6 +181,7 @@ impl AppState {
             hovered_file: None,
             focused_repo: None,
             repo_offsets: HashMap::new(),
+            repo_drag_motion: HashMap::new(),
             help_open: false,
             spotlight_away: false,
             last_interaction_ms: now_ms(),
@@ -243,8 +257,10 @@ impl AppState {
         };
         if let Some(hid) = host_filter {
             self.repo_offsets.retain(|(h, _), _| h != &hid);
+            self.repo_drag_motion.retain(|(h, _), _| h != &hid);
         } else {
             self.repo_offsets.clear();
+            self.repo_drag_motion.clear();
         }
         self.active_camera_mut().reset();
     }

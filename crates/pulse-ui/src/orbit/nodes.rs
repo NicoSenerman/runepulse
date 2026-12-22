@@ -1,6 +1,6 @@
 use pulse_protocol::{AgentInfo, FileNode, PulseAction};
 use rune::tok::motion;
-use rune::{Color, El, MotionIntent, Transition, Tx, col, el, row, text};
+use rune::{Color, El, MotionIntent, Spring, Transition, Tx, col, el, row, text};
 
 use crate::format::{
     compact_folder_hint, file_matched_id, format_compact_age, format_compact_count,
@@ -8,10 +8,11 @@ use crate::format::{
 };
 use crate::orbit::layout::{LabelTier, PlacedAgentBeacon, PlacedOrb};
 use crate::orbit::metrics::{
-    BLOAT_HIGH_LINES, BLOAT_WARN_LINES, ORB_HALO_PAD, action_heat_rgb, bloat_tier, compute_heat,
-    crossed_threshold, effective_display_action, growth_norm, is_contested, is_legacy_quiet,
-    session_line_delta, thrash_norm,
+    BLOAT_HIGH_LINES, BLOAT_WARN_LINES, ORB_HALO_PAD, action_heat_rgb, compute_heat,
+    crossed_threshold, effective_bloat_tier, effective_display_action, growth_norm,
+    is_bloated_alarm, is_contested, is_legacy_quiet, session_line_delta, thrash_norm,
 };
+use crate::orbit::well::BEACON_TILT_SPRING;
 use crate::shaders::FileOrbUniforms;
 use crate::state::selectors::{is_file_dimmed, is_file_hovered, is_milestone_spotlight_file};
 use crate::state::{AppState, HostRuntime};
@@ -25,6 +26,8 @@ pub fn build_file_orb_node(
     host_id: &str,
     file: &FileNode,
     orb: &PlacedOrb,
+    frame_spring: Spring,
+    z_lift: i16,
 ) -> El {
     let pal = ctx.pal;
     let matched_id = file_matched_id(host_id, &file.path);
@@ -42,7 +45,7 @@ pub fn build_file_orb_node(
     let legacy_quiet = is_legacy_quiet(file);
     let contested = is_contested(file);
 
-    let bt = bloat_tier(file.line_count);
+    let bt = effective_bloat_tier(file);
     let use_lightweight_orb = !orb.is_mutation
         && !is_live
         && !contested
@@ -72,7 +75,7 @@ pub fn build_file_orb_node(
             .absolute(orb.cx - orb.r, orb.cy - orb.r)
             .size(dia, dia)
             .radius(orb.r)
-            .paint_order(0)
+            .paint_order(z_lift)
             .fill(pal.tint(tint_col, if pal.dark { 0.16 } else { 0.12 }))
             .border(1.4, pal.tint(tint_col, 0.58))
             .opacity(orb_opacity)
@@ -80,7 +83,7 @@ pub fn build_file_orb_node(
             .group_scale(1.06)
             .press_scale(0.95)
             .motion(motion::SNAP)
-            .frame_motion(motion::SNAP)
+            .frame_motion(frame_spring)
             .transition(Transition::scale(0.35).combined(Transition::opacity()))
             .on_hover_change(move |st: &mut AppState, inside: bool, _tx: &mut Tx| {
                 st.set_hovered_file(&hid_hover, &path_hover, inside);
@@ -116,14 +119,14 @@ pub fn build_file_orb_node(
             .absolute(orb.cx - orb.r - ORB_HALO_PAD, orb.cy - orb.r - ORB_HALO_PAD)
             .size(box_sz, box_sz)
             .radius(box_sz * 0.5)
-            .paint_order(0)
+            .paint_order(z_lift)
             .fill(Color::TRANSPARENT)
             .opacity(orb_opacity)
             .hover_group_shared(hover_grp)
             .group_scale(1.06)
             .press_scale(0.95)
             .motion(motion::SNAP)
-            .frame_motion(motion::SNAP)
+            .frame_motion(frame_spring)
             .transition(Transition::scale(0.35).combined(Transition::opacity()))
             .motion_intent(MotionIntent::PULSE)
             .shader(shader)
@@ -151,6 +154,7 @@ pub fn build_file_orb_node(
     node
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_equatorial_nameplate(
     ctx: StageRenderCtx<'_>,
     host_id: &str,
@@ -158,6 +162,8 @@ pub fn build_equatorial_nameplate(
     orb: &PlacedOrb,
     display_label: &str,
     promoted: bool,
+    frame_spring: Spring,
+    z_lift: i16,
 ) -> El {
     let pal = ctx.pal;
     let matched_id = file_matched_id(host_id, &file.path);
@@ -177,9 +183,14 @@ pub fn build_equatorial_nameplate(
     let session_delta = session_line_delta(file);
 
     let mut row1 = row().items_center().gap(6.0);
-    if is_live || !orb.is_mutation {
-        row1 = row1.child(status_dot(5.5, tint_col));
-    }
+    row1 = row1.child(status_dot(
+        5.5,
+        if is_live {
+            tint_col
+        } else {
+            pal.tint(tint_col, 0.72)
+        },
+    ));
     row1 = row1.child(
         text(display_label)
             .font(if !orb.is_mutation {
@@ -197,8 +208,6 @@ pub fn build_equatorial_nameplate(
         row1 = row1.child(micro_tag("NEW", pal.create_green, pal));
     } else if eff_act == PulseAction::Delete {
         row1 = row1.child(micro_tag("DEL", pal.delete_coral, pal));
-    } else if !orb.is_mutation && orb.r >= 20.0 {
-        row1 = row1.child(micro_tag("READ", pal.read_cyan, pal));
     }
 
     // Single primary alarm slot on row1 by strict priority to avoid badge soup.
@@ -230,21 +239,26 @@ pub fn build_equatorial_nameplate(
     if let Some(lc) = file.line_count
         && lc > 0
     {
+        let bloated_alarm = is_bloated_alarm(file);
         let lc_txt = if crossed.is_some() {
             format!("↑ {}", format_lines_compact(lc))
-        } else if lc >= BLOAT_HIGH_LINES {
+        } else if bloated_alarm && lc >= BLOAT_HIGH_LINES {
             format!("▲ {}", format_lines_compact(lc))
         } else {
             format_lines_compact(lc)
         };
         row1 = row1.child(
             text(lc_txt)
-                .font(if lc >= BLOAT_WARN_LINES {
+                .font(if bloated_alarm && lc >= BLOAT_WARN_LINES {
                     TYPE_MONO_NUM
                 } else {
                     TYPE_MONO
                 })
-                .color(pal.bloat_color(lc)),
+                .color(if bloated_alarm {
+                    pal.bloat_color(lc)
+                } else {
+                    pal.muted
+                }),
         );
         if eff_act != PulseAction::Create
             && let Some(d) = session_delta
@@ -389,8 +403,8 @@ pub fn build_equatorial_nameplate(
     el().key(format!("plate-{host_id}-{}", file.path))
         .absolute(lx - box_w * 0.5, ly - box_h * 0.5)
         .w(box_w)
-        .paint_order(if promoted { 30 } else { 10 })
-        .frame_motion(motion::SNAP)
+        .paint_order(if promoted { 60 } else { 10 + z_lift })
+        .frame_motion(frame_spring)
         .transition(Transition::scale(0.95).combined(Transition::opacity()))
         .center()
         .opacity(if dimmed && !promoted {
@@ -409,6 +423,8 @@ pub fn build_plate_leader_tick(
     host_id: &str,
     file: &FileNode,
     orb: &PlacedOrb,
+    frame_spring: Spring,
+    z_lift: i16,
 ) -> Option<El> {
     if orb.label_tier == LabelTier::HoverOnly {
         return None;
@@ -430,8 +446,8 @@ pub fn build_plate_leader_tick(
             .absolute(px - 2.0, py - 2.0)
             .size(4.0, 4.0)
             .radius(2.0)
-            .paint_order(1)
-            .frame_motion(motion::SNAP)
+            .paint_order(1 + z_lift)
+            .frame_motion(frame_spring)
             .fill(ctx.pal.tint(tint, 0.55)),
     )
 }
@@ -441,6 +457,9 @@ pub fn build_orbit_agent_beacon(
     h: &HostRuntime,
     a: &AgentInfo,
     beacon: &PlacedAgentBeacon,
+    frame_spring: Spring,
+    tilt: f32,
+    z_lift: i16,
 ) -> El {
     let chip = build_agent_chip(ctx.s, h, a, ctx.pal, false);
     let bw = beacon.w.clamp(120.0, (ctx.stage_w - 16.0).max(120.0));
@@ -448,8 +467,10 @@ pub fn build_orbit_agent_beacon(
     el().key(format!("orbit-beacon-{}-{}", h.config.id, a.id))
         .absolute(left, beacon.y - 14.0)
         .w(bw)
-        .paint_order(20)
-        .frame_motion(motion::SNAP)
+        .paint_order(20 + z_lift)
+        .frame_motion(frame_spring)
+        .rotate(tilt)
+        .rotate_motion(BEACON_TILT_SPRING)
         .center()
         .child(chip)
 }
