@@ -81,6 +81,7 @@ pub fn build_file_orb_node(
             .press_scale(0.95)
             .motion(motion::SNAP)
             .frame_motion(motion::SNAP)
+            .transition(Transition::scale(0.35).combined(Transition::opacity()))
             .on_hover_change(move |st: &mut AppState, inside: bool, _tx: &mut Tx| {
                 st.set_hovered_file(&hid_hover, &path_hover, inside);
             })
@@ -123,6 +124,7 @@ pub fn build_file_orb_node(
             .press_scale(0.95)
             .motion(motion::SNAP)
             .frame_motion(motion::SNAP)
+            .transition(Transition::scale(0.35).combined(Transition::opacity()))
             .motion_intent(MotionIntent::PULSE)
             .shader(shader)
             .on_hover_change(move |st: &mut AppState, inside: bool, _tx: &mut Tx| {

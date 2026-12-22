@@ -1,8 +1,10 @@
 # Runepulse
 
-**Live GPU-rendered architectural radar for supervising autonomous coding agents across local and remote machines.**
+**Everyone builds dashboards to watch agents. Runepulse puts your codebase at the center.**
 
-Runepulse is not a line-by-line code reviewer or linter replacement — it is a high-level spatial monitor built in Rust on [`anomalyco/rune`](https://github.com/anomalyco/rune) so you can watch agents work in real time, spot architectural drift early, inspect diffs/files in a docked native viewer, and intervene in one keystroke.
+Terminal grids, chat streams, and token dashboards watch the *workers* — once you run 3–6 agents in parallel, scrolling green logs won't tell you when your architecture is rotting. Git worktrees isolate write races, not 800-line monoliths, copy-pasted duplicates, skipped tests, or an agent burning tokens in an `A→B→A` revert loop.
+
+Runepulse flips the axis: your **files and repositories** sit at the center of a GPU-rendered spatial radar built in Rust on [`anomalyco/rune`](https://github.com/anomalyco/rune), while agents appear as live energy beams acting on them. It works from real filesystem + git telemetry across local and remote dev machines (harness-agnostic — Claude Code, Codex, OpenCode, Cursor, Pi, Aider), surfaces structural drift the moment it happens, and lets you inspect diffs or copy a steering nudge in one keystroke.
 
 ![Runepulse orbital radar](docs/preview.png)
 

@@ -148,6 +148,7 @@ pub fn handle_global_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.mark_caught_up();
                 true
             }
+            "." if s.story_step.is_some() => s.advance_story_beat(),
             _ => false,
         },
         _ => false,

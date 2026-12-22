@@ -359,6 +359,7 @@ pub fn build_clone_chord(
         .size(w, h)
         .paint_order(2)
         .frame_motion(motion::SNAP)
+        .transition(Transition::opacity())
         .fill(Color::TRANSPARENT)
         .shader(
             AgentTetherUniforms {

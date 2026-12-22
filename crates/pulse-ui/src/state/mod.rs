@@ -3,6 +3,7 @@ pub mod inspector_state;
 pub mod milestones;
 pub mod reducers;
 pub mod selectors;
+pub mod story;
 pub mod viewport;
 
 use std::collections::{HashMap, VecDeque};
@@ -134,6 +135,7 @@ pub struct AppState {
     pub viewport: [f32; 2],
     pub stage_size: [f32; 2],
     pub cmd_tx: Option<mpsc::Sender<WorkerCmd>>,
+    pub story_step: Option<u8>,
 }
 
 impl AppState {
@@ -178,6 +180,7 @@ impl AppState {
             viewport: [1280.0, 820.0],
             stage_size: [1280.0, 720.0],
             cmd_tx: None,
+            story_step: None,
         }
     }
 

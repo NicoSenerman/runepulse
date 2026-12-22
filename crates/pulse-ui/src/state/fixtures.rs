@@ -47,6 +47,9 @@ pub const SNAPSHOT_SCENES: &[SceneEntry] = &[
     ("showcase", |s| {
         s.seed_showcase_fixture();
     }),
+    ("story", |s| {
+        s.seed_story_start();
+    }),
     ("signals-zoom", |s| {
         s.seed_signals_fixture();
         s.theme.variant = crate::theme::MonokaiVariant::Machine;
