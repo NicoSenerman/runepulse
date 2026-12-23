@@ -1,4 +1,6 @@
 pub mod fixtures;
+pub mod folder_explorer;
+pub mod folder_index;
 pub mod inspector_state;
 pub mod milestones;
 pub mod reducers;
@@ -12,14 +14,22 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use pulse_protocol::{AgentInfo, AgentStatus, FileNode, RepoInfo, TimelineEvent};
 use rune::Tx;
+use rune_kit::diff::DiffMode;
 
 use crate::hosts::{HostConfig, WorkerCmd, load_hosts_config};
 use crate::orbit::camera::OrbitCamera;
 use crate::theme::{Palette, ThemeConfig};
 
+pub use folder_explorer::{
+    DEFAULT_EXPLORER_SPLIT_H, DEFAULT_EXPLORER_SPLIT_V, EXPLORER_ROOT_DEPTH, EXPLORER_SUBDIR_DEPTH,
+    FolderInspectorState,
+};
+pub use folder_index::{
+    ChangedFilter, ExplorerFileMeta, ExplorerLens, FolderRollup, RefactoredKind, RepoExplorerIndex,
+    is_doc_file,
+};
 pub use inspector_state::{
-    AgentPopoverState, FileInspectorState, FileViewTab, FolderInspectorState, InspectorFallbacks,
-    InspectorState,
+    AgentPopoverState, FileInspectorState, FileViewTab, InspectorFallbacks, InspectorState,
 };
 pub use milestones::{ArchMilestone, AwaySummary, MilestoneKind};
 pub use viewport::{DockMode, ScreenClass, ViewportProfile};
@@ -177,6 +187,7 @@ pub struct AppState {
     pub reduced_motion: bool,
     pub frozen: bool,
     pub docked_split: bool,
+    pub preferred_diff_mode: DiffMode,
     pub split_ratio_h: f32,
     pub split_ratio_v: f32,
     pub hovered_agents: Option<(String, Vec<String>)>,
@@ -199,6 +210,7 @@ pub struct AppState {
     pub tick_epoch: u64,
     pub cooldown_ticks: u64,
     pub inspector: Option<InspectorState>,
+    pub next_explorer_gen: u64,
     pub fallbacks: InspectorFallbacks,
     pub viewport: [f32; 2],
     pub stage_size: [f32; 2],
@@ -220,6 +232,11 @@ impl AppState {
         } else {
             ThemeConfig::load_from_system()
         };
+        let preferred_diff_mode = if rune::is_headless() {
+            DiffMode::Split
+        } else {
+            load_preferred_diff_mode()
+        };
         Self {
             hosts,
             all_camera: OrbitCamera::new(),
@@ -230,6 +247,7 @@ impl AppState {
             reduced_motion: false,
             frozen: false,
             docked_split: true,
+            preferred_diff_mode,
             split_ratio_h: 0.54,
             split_ratio_v: 0.46,
             hovered_agents: None,
@@ -247,6 +265,7 @@ impl AppState {
             tick_epoch: 0,
             cooldown_ticks: 0,
             inspector: None,
+            next_explorer_gen: 0,
             fallbacks: InspectorFallbacks::new(),
             viewport: [1280.0, 820.0],
             stage_size: [1280.0, 720.0],
@@ -371,4 +390,54 @@ impl AppState {
             tx.animated();
         }
     }
+
+    pub fn set_preferred_diff_mode(&mut self, mode: DiffMode) {
+        self.preferred_diff_mode = mode;
+        if !cfg!(test) && !rune::is_headless() {
+            save_preferred_diff_mode(mode);
+        }
+    }
+}
+
+fn prefs_toml_path() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(std::path::PathBuf::from(home).join(".config/runepulse/prefs.toml"))
+}
+
+fn load_preferred_diff_mode() -> DiffMode {
+    let Some(path) = prefs_toml_path() else {
+        return DiffMode::Split;
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return DiffMode::Split;
+    };
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("diff_mode")
+            && let Some((_, val)) = rest.split_once('=')
+        {
+            let v = val.trim().trim_matches(|c| c == '"' || c == '\'');
+            if v.eq_ignore_ascii_case("unified") {
+                return DiffMode::Unified;
+            }
+            if v.eq_ignore_ascii_case("split") {
+                return DiffMode::Split;
+            }
+        }
+    }
+    DiffMode::Split
+}
+
+fn save_preferred_diff_mode(mode: DiffMode) {
+    let Some(path) = prefs_toml_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let val = match mode {
+        DiffMode::Unified => "unified",
+        DiffMode::Split => "split",
+    };
+    let _ = std::fs::write(path, format!("diff_mode = \"{val}\"\n"));
 }

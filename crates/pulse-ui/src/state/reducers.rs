@@ -188,6 +188,26 @@ impl AppState {
             self.send_cmd(fi.open_in_zed_cmd());
             return true;
         }
+        if let Some(InspectorState::Folder(fo)) = &self.inspector {
+            self.send_cmd(WorkerCmd::OpenInZed {
+                host_id: fo.host_id.clone(),
+                path: fo.root_path.clone(),
+                line: None,
+            });
+            return true;
+        }
+        false
+    }
+
+    pub fn open_folder_repo_in_zed(&self) -> bool {
+        if let Some(InspectorState::Folder(fo)) = &self.inspector {
+            self.send_cmd(WorkerCmd::OpenInZed {
+                host_id: fo.host_id.clone(),
+                path: fo.root_path.clone(),
+                line: None,
+            });
+            return true;
+        }
         false
     }
 
@@ -521,15 +541,29 @@ impl AppState {
                     }
                     h.timeline.push_back(event);
 
-                    if let Some(InspectorState::File(ref mut fi)) = self.inspector
-                        && fi.host_id == host_id
-                        && fi.path == pulse_path
-                    {
-                        if fi.auto_follow {
-                            notify_open_file = Some((pulse_path, fi.diff_base));
-                        } else {
-                            fi.pending_update_ms = Some(now_ms());
+                    match &mut self.inspector {
+                        Some(InspectorState::File(fi))
+                            if fi.host_id == host_id && fi.path == pulse_path =>
+                        {
+                            if fi.auto_follow {
+                                notify_open_file = Some((pulse_path, fi.diff_base));
+                            } else {
+                                fi.pending_update_ms = Some(now_ms());
+                            }
                         }
+                        Some(InspectorState::Folder(fo)) if fo.host_id == host_id => {
+                            fo.sync_live_update(&h.files);
+                            if let Some(ref mut fi) = fo.selected_file
+                                && fi.path == pulse_path
+                            {
+                                if fi.auto_follow {
+                                    notify_open_file = Some((pulse_path, fi.diff_base));
+                                } else {
+                                    fi.pending_update_ms = Some(now_ms());
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 StreamEvent::TimelinePulse { event, .. } => {
@@ -559,6 +593,11 @@ impl AppState {
                             h.files[pos] = f;
                         }
                     }
+                    if let Some(InspectorState::Folder(ref mut fo)) = self.inspector
+                        && fo.host_id == host_id
+                    {
+                        fo.sync_live_update(&h.files);
+                    }
                 }
                 StreamEvent::RepoAdded { repo, .. } => {
                     if let Some(pos) = h.repos.iter().position(|r| r.root == repo.root) {
@@ -569,6 +608,11 @@ impl AppState {
                 }
                 StreamEvent::FilesPruned { paths, .. } => {
                     h.files.retain(|f| !paths.contains(&f.path));
+                    if let Some(InspectorState::Folder(ref mut fo)) = self.inspector
+                        && fo.host_id == host_id
+                    {
+                        fo.refresh_index(&h.files);
+                    }
                 }
             }
         }

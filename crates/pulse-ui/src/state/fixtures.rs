@@ -1336,17 +1336,20 @@ impl AppState {
     pub fn open_demo_folder_inspector(&mut self) {
         self.seed_demo_fixture();
         let root = "/workspace/data-pipeline".to_string();
+        let files = self.hosts[0].files.clone();
         let mut folder = FolderInspectorState::new(
             "devbox".into(),
             root.clone(),
             repo_matched_id("devbox", &root),
+            1,
         );
-        folder.apply_tree(build_demo_tree_response(
-            "devbox",
-            &root,
-            &self.hosts[0].files,
-        ));
+        folder.apply_tree(
+            build_demo_tree_response("devbox", &root, &files),
+            super::EXPLORER_ROOT_DEPTH,
+            &files,
+        );
         self.inspector = Some(InspectorState::Folder(Box::new(folder)));
+        self.auto_select_folder_file(None);
     }
 }
 
@@ -1554,19 +1557,33 @@ pub fn build_demo_tree_response(host_id: &str, root: &str, files: &[FileNode]) -
     let mut entries = Vec::new();
     let mut seen_dirs = std::collections::BTreeSet::new();
     for f in files.iter().filter(|f| f.repo_root == root) {
-        if !f.folder.is_empty() && seen_dirs.insert(f.folder.clone()) {
-            entries.push(TreeEntry {
-                path: format!("{root}/{}", f.folder),
-                rel_path: f.folder.clone(),
-                name: f.folder.rsplit('/').next().unwrap_or(&f.folder).into(),
-                is_dir: true,
-                git_status: None,
-                lines_added: 0,
-                lines_removed: 0,
-                last_touched_ms: None,
-                last_action: None,
-                redacted: false,
-            });
+        if !f.folder.is_empty() {
+            let mut acc = String::new();
+            for part in f.folder.split('/') {
+                if !acc.is_empty() {
+                    acc.push('/');
+                }
+                acc.push_str(part);
+                if seen_dirs.insert(acc.clone()) {
+                    entries.push(TreeEntry {
+                        path: format!("{root}/{acc}"),
+                        rel_path: acc.clone(),
+                        name: part.into(),
+                        is_dir: true,
+                        git_status: None,
+                        lines_added: 0,
+                        lines_removed: 0,
+                        last_touched_ms: None,
+                        last_action: None,
+                        redacted: false,
+                        has_children: true,
+                        line_count: None,
+                        baseline_line_count: None,
+                        clone_count: 0,
+                        signals: FileSignals::default(),
+                    });
+                }
+            }
         }
         entries.push(TreeEntry {
             path: f.path.clone(),
@@ -1583,11 +1600,17 @@ pub fn build_demo_tree_response(host_id: &str, root: &str, files: &[FileNode]) -
             last_touched_ms: Some(f.last_touched_ms),
             last_action: Some(f.last_action),
             redacted: f.redacted,
+            has_children: false,
+            line_count: f.line_count,
+            baseline_line_count: f.baseline_line_count,
+            clone_count: f.clones.len() as u16,
+            signals: f.signals.clone(),
         });
     }
     TreeResponse {
         host: host_id.into(),
         root: root.into(),
         entries,
+        truncated: false,
     }
 }

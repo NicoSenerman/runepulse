@@ -53,6 +53,7 @@ pub fn is_hard_ignored_dir_name(name: &str) -> bool {
             | "zig-out"
             | ".direnv"
             | ".devenv"
+            | ".codegraph"
             | ".tmp"
     )
 }

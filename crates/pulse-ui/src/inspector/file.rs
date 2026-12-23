@@ -1,8 +1,8 @@
 use pulse_protocol::DiffBase;
 use rune::tok::motion;
 use rune::{Color, El, Tx, col, el, row, text};
-use rune_kit::Kit;
 use rune_kit::diff::DiffMode;
+use rune_kit::{Kit, SegmentedControl};
 
 use crate::format::{format_lines_compact, format_relative_age, middle_truncate, repo_matched_id};
 use crate::hosts::WorkerCmd;
@@ -40,7 +40,85 @@ pub fn build_file_inspector_card(
     } else {
         ((vp.width * 0.88).min(1380.0), vp.height * 0.86)
     };
-    let narrow = width < 1140.0;
+    let allow_split_diff = !docked && width >= 1080.0;
+    let is_md = fi.data.as_ref().and_then(|d| d.language.as_deref()) == Some("markdown");
+    let has_diff = fi
+        .data
+        .as_ref()
+        .and_then(|d| d.unified_diff.as_ref())
+        .is_some();
+    let owner_agent = file_owner_agent(s, &fi.host_id, &fi.path)
+        .filter(|o| o.terminal_id.is_some() || o.pane_id.is_some());
+    let has_dock_btn = vp.can_dock_split();
+
+    // Build view-mode SegmentedControl (compact, consistent with Folder Explorer).
+    let mut tab_labels: Vec<&'static str> = Vec::with_capacity(4);
+    let mut tab_targets: Vec<FileViewTab> = Vec::with_capacity(4);
+    if has_diff {
+        if allow_split_diff {
+            tab_labels.push("Split");
+            tab_targets.push(FileViewTab::SplitDiff);
+        }
+        tab_labels.push("Unified");
+        tab_targets.push(FileViewTab::UnifiedDiff);
+    }
+    tab_labels.push("Full File");
+    tab_targets.push(FileViewTab::FullFile);
+    if is_md {
+        tab_labels.push("Markdown");
+        tab_targets.push(FileViewTab::Markdown);
+    }
+    let active_tab_idx = tab_targets
+        .iter()
+        .position(|&t| t == fi.tab)
+        .or_else(|| {
+            if fi.tab == FileViewTab::SplitDiff {
+                tab_targets
+                    .iter()
+                    .position(|&t| t == FileViewTab::UnifiedDiff)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    let targets_c = tab_targets.clone();
+    let mode_seg = SegmentedControl::new(&tab_labels, Some(active_tab_idx))
+        .key("file-insp-tabs")
+        .label("File view mode")
+        .as_tabs()
+        .fit()
+        .on_pick(move |st: &mut AppState, i: usize, _tx: &mut Tx| {
+            let Some(&target) = targets_c.get(i) else {
+                return;
+            };
+            if target == FileViewTab::SplitDiff {
+                st.set_preferred_diff_mode(DiffMode::Split);
+            } else if target == FileViewTab::UnifiedDiff {
+                st.set_preferred_diff_mode(DiffMode::Unified);
+            }
+            if let Some(InspectorState::File(ref mut f)) = st.inspector {
+                f.tab = target;
+                f.diff_state.set_mode(if target == FileViewTab::SplitDiff {
+                    DiffMode::Split
+                } else {
+                    DiffMode::Unified
+                });
+            }
+        })
+        .build(kit);
+
+    // Accurate pixel budget for the controls strip so `✕ Esc` NEVER clips off the right edge.
+    let seg_w = (tab_labels.len() as f32) * 70.0 + 18.0;
+    let controls_w = 56.0 // ‹ ›
+        + 108.0 // Base: Session
+        + seg_w
+        + 76.0 // Zed (Z)
+        + if owner_agent.is_some() { 108.0 } else { 0.0 }
+        + 94.0 // Nudge (C)
+        + if has_dock_btn { 92.0 } else { 0.0 }
+        + 72.0 // ✕ Esc
+        + 64.0; // gaps + padding
+    let two_row = width < controls_w + 320.0;
 
     let rel = fi
         .data
@@ -49,12 +127,25 @@ pub fn build_file_inspector_card(
         .unwrap_or(&fi.path);
     let repo_root = fi.data.as_ref().and_then(|d| d.repo_root.clone());
 
-    let max_rel_chars = if narrow {
-        ((width - 210.0) / 8.2).floor().clamp(18.0, 56.0) as usize
+    let repo_chars = repo_root
+        .as_deref()
+        .map(|r| r.rsplit('/').next().unwrap_or(r).len().min(20))
+        .unwrap_or(0);
+    let fixed_crumbs_w = (fi.host_id.len() as f32) * 8.0 + (repo_chars as f32) * 7.6 + 150.0;
+    let avail_rel_w = if two_row {
+        width - 96.0 - fixed_crumbs_w
     } else {
-        ((width - 780.0) / 8.2).floor().clamp(20.0, 60.0) as usize
+        width - controls_w - fixed_crumbs_w
     };
-    let mut crumbs = row().items_center().gap(7.0).min_w(0.0).clip_x();
+    let max_rel_chars = (avail_rel_w / 8.2).floor().clamp(14.0, 60.0) as usize;
+
+    let mut crumbs = row()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .items_center()
+        .gap(7.0)
+        .clip_x();
     crumbs = crumbs.child(
         text(fi.host_id.to_uppercase())
             .font(TYPE_MONO_NUM)
@@ -117,14 +208,15 @@ pub fn build_file_inspector_card(
         DiffBase::Head => "Base: HEAD",
         DiffBase::Turn => "Base: Turn",
     };
-    let is_md = fi.data.as_ref().and_then(|d| d.language.as_deref()) == Some("markdown");
-    let has_diff = fi
-        .data
-        .as_ref()
-        .and_then(|d| d.unified_diff.as_ref())
-        .is_some();
 
-    let mut controls = row().items_center().gap(6.0).flex_wrap();
+    let close_btn = action_btn("insp-close", "✕ Esc", pal, |st, tx| {
+        st.close_inspector(tx);
+    });
+
+    let mut controls = row().items_center().gap(6.0);
+    if two_row {
+        controls = controls.flex_wrap();
+    }
     controls = controls
         .child(action_btn("insp-prev", "‹", pal, |st, tx| {
             st.step_inspector_file(-1, tx);
@@ -132,50 +224,13 @@ pub fn build_file_inspector_card(
         .child(action_btn("insp-next", "›", pal, |st, tx| {
             st.step_inspector_file(1, tx);
         }))
+        .child(mode_seg)
         .child(action_btn("insp-base", diff_base_label, pal, |st, _| {
             st.cycle_inspector_diff_base();
-        }));
+        }))
+        .child(zed_btn("insp-zed", fi.open_in_zed_cmd(), pal));
 
-    if has_diff {
-        if !narrow {
-            controls = controls.child(tab_btn(
-                "tab-split",
-                "Split",
-                fi.tab == FileViewTab::SplitDiff,
-                FileViewTab::SplitDiff,
-                pal,
-            ));
-        }
-        controls = controls.child(tab_btn(
-            "tab-unified",
-            "Unified",
-            fi.tab == FileViewTab::UnifiedDiff,
-            FileViewTab::UnifiedDiff,
-            pal,
-        ));
-    }
-    controls = controls.child(tab_btn(
-        "tab-full",
-        "Full File",
-        fi.tab == FileViewTab::FullFile,
-        FileViewTab::FullFile,
-        pal,
-    ));
-    if is_md {
-        controls = controls.child(tab_btn(
-            "tab-md",
-            "Markdown",
-            fi.tab == FileViewTab::Markdown,
-            FileViewTab::Markdown,
-            pal,
-        ));
-    }
-
-    controls = controls.child(zed_btn("insp-zed", fi.open_in_zed_cmd(), pal));
-
-    if let Some(owner) = file_owner_agent(s, &fi.host_id, &fi.path)
-        && (owner.terminal_id.is_some() || owner.pane_id.is_some())
-    {
+    if let Some(owner) = owner_agent {
         let hid_h = fi.host_id.clone();
         let tid_h = owner.terminal_id.clone();
         let pid_h = owner.pane_id.clone();
@@ -222,36 +277,40 @@ pub fn build_file_inspector_card(
         })
     });
 
-    if vp.can_dock_split() {
+    if has_dock_btn {
         controls = controls.child(action_btn(
             "insp-dock",
-            if docked { "Expand (F)" } else { "Split (F)" },
+            if docked { "Expand (F)" } else { "Dock (F)" },
             pal,
             |st, tx| st.toggle_docked_split(tx),
         ));
     }
-    controls = controls.child(action_btn("insp-close", "✕ Esc", pal, |st, tx| {
-        st.close_inspector(tx);
-    }));
 
-    let header = if narrow {
+    let header = if two_row {
         col()
-            .key("insp-hdr-narrow")
+            .key("insp-hdr-two-row")
             .w_full()
             .fill(pal.surface_alt)
             .child(
                 col()
                     .w_full()
                     .px(14.0)
-                    .py(10.0)
-                    .gap(8.0)
-                    .child(crumbs)
+                    .py(9.0)
+                    .gap(7.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .items_center()
+                            .gap(10.0)
+                            .child(crumbs)
+                            .child(close_btn),
+                    )
                     .child(controls),
             )
             .child(hairline(pal))
     } else {
         col()
-            .key("insp-hdr-wide")
+            .key("insp-hdr-one-row")
             .w_full()
             .fill(pal.surface_alt)
             .child(
@@ -260,10 +319,9 @@ pub fn build_file_inspector_card(
                     .items_center()
                     .px(16.0)
                     .py(10.0)
-                    .gap(12.0)
+                    .gap(10.0)
                     .child(crumbs)
-                    .child(el().grow(1.0))
-                    .child(controls),
+                    .child(controls.child(close_btn)),
             )
             .child(hairline(pal))
     };
@@ -414,33 +472,41 @@ pub fn build_file_inspector_card(
             .child(el().w_full().h(1.0).fill(pal.tint(pal.edit_amber, 0.35)))
     });
 
-    let body_ver = (
-        fi.host_id.as_str(),
-        fi.path.as_str(),
-        fi.diff_base as u8,
-        fi.tab as u8,
-        fi.loading,
-        fi.error.as_deref(),
-        fi.data.as_ref().map(|d| {
-            (
-                d.size_bytes,
-                d.lines_added,
-                d.lines_removed,
-                d.deleted,
-                d.redacted,
-                d.binary,
-                d.truncated,
-                d.touches.len(),
-                d.unified_diff.as_ref().map(String::len),
-            )
-        }),
-        s.theme,
-        docked,
-        (width.round() as i32, height.round() as i32),
-    );
-    let body = rune::memo("file-inspector-body", body_ver, || {
-        build_file_body(s, fi, kit, pal).mount_whole()
-    });
+    let is_diff = matches!(fi.tab, FileViewTab::SplitDiff | FileViewTab::UnifiedDiff)
+        && fi
+            .data
+            .as_ref()
+            .and_then(|d| d.unified_diff.as_ref())
+            .is_some();
+    let body = if is_diff {
+        // DiffView virtualizes and per-row-memoizes internally via DiffState::rev; an outer
+        // memo would block interactive hunk expansion and line selection.
+        build_file_body(s, fi, kit, pal)
+    } else {
+        let body_ver = (
+            fi.host_id.as_str(),
+            fi.path.as_str(),
+            fi.diff_base as u8,
+            fi.tab as u8,
+            fi.loading,
+            fi.error.as_deref(),
+            fi.data.as_ref().map(|d| {
+                (
+                    d.size_bytes,
+                    d.deleted,
+                    d.redacted,
+                    d.binary,
+                    d.truncated,
+                    d.touches.len(),
+                )
+            }),
+            s.theme,
+            docked,
+        );
+        rune::memo("file-inspector-body", body_ver, || {
+            build_file_body(s, fi, kit, pal).mount_whole()
+        })
+    };
     let rad = if docked { 0.0 } else { pal.radii.panel };
 
     let mut card = col().key(format!("inspector-card-{}", fi.matched_id));
@@ -471,49 +537,4 @@ pub fn build_file_inspector_card(
             .matched_crop_centered();
     }
     card
-}
-
-fn tab_btn(
-    key: &'static str,
-    label: &'static str,
-    active: bool,
-    target: FileViewTab,
-    pal: &Palette,
-) -> El {
-    row()
-        .key(key)
-        .px(9.0)
-        .py(4.0)
-        .radius(pal.radii.control)
-        .fill(if active {
-            pal.surface_elevated
-        } else {
-            Color::TRANSPARENT
-        })
-        .border(
-            1.0,
-            if active {
-                pal.panel_outline
-            } else {
-                Color::TRANSPARENT
-            },
-        )
-        .hover_fill(pal.surface_elevated)
-        .press_scale(0.96)
-        .motion(motion::SNAP)
-        .on_press(move |st: &mut AppState| {
-            if let Some(InspectorState::File(ref mut fi)) = st.inspector {
-                fi.tab = target;
-                fi.diff_state.set_mode(if target == FileViewTab::SplitDiff {
-                    DiffMode::Split
-                } else {
-                    DiffMode::Unified
-                });
-            }
-        })
-        .child(
-            text(label)
-                .font(if active { TYPE_HUD_BOLD } else { TYPE_HUD })
-                .color(if active { pal.fg } else { pal.muted }),
-        )
 }

@@ -1,7 +1,7 @@
 use rune::{Key, KeyEvent, Tx};
 
 use crate::state::selectors::is_modal_open;
-use crate::state::{AppState, InspectorState, StageFilter};
+use crate::state::{AppState, ExplorerLens, InspectorState, StageFilter};
 
 pub fn handle_global_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if (ev.mods.ctrl || ev.mods.cmd) && !ev.mods.alt {
@@ -18,9 +18,31 @@ pub fn handle_global_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 
     let modal_open = is_modal_open(s);
+    let in_folder = matches!(s.inspector, Some(InspectorState::Folder(_)));
+    let search_focused = in_folder
+        && (tx.focus_within("folder-search-wrap")
+            || matches!(
+                &s.inspector,
+                Some(InspectorState::Folder(fo)) if fo.search_edit.focused
+            ));
+    let tree_focused = in_folder && tx.focus_within("folder-tree");
+
+    if search_focused && ev.key != Key::Escape {
+        return false;
+    }
 
     match &ev.key {
         Key::Escape => {
+            if search_focused {
+                if let Some(InspectorState::Folder(ref mut fo)) = s.inspector
+                    && !fo.search_edit.text.is_empty()
+                {
+                    fo.clear_search();
+                    return true;
+                }
+                tx.focus("folder-tree", false);
+                return true;
+            }
             if s.help_open {
                 s.help_open = false;
                 return true;
@@ -56,12 +78,22 @@ pub fn handle_global_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         Key::Text(t) => match t.as_str() {
+            // Preserve Rune Tree's native type-ahead search while the tree has focus.
+            _ if tree_focused && t.len() == 1 && !matches!(t.as_str(), "/" | "[" | "]" | "?") => {
+                false
+            }
             "?" => {
                 s.help_open = !s.help_open;
                 true
             }
             "q" | "Q" if !modal_open && s.inspector.is_none() => {
                 tx.quit();
+                true
+            }
+            "1" | "2" | "3" if in_folder => {
+                if let Some(InspectorState::Folder(ref mut fo)) = s.inspector {
+                    fo.lens = ExplorerLens::from_index((t.as_bytes()[0] - b'1') as usize);
+                }
                 true
             }
             "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" if !modal_open => {
@@ -124,15 +156,32 @@ pub fn handle_global_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.toggle_freeze();
                 true
             }
-            "[" if matches!(s.inspector, Some(InspectorState::File(_))) => {
+            "[" if matches!(
+                s.inspector,
+                Some(InspectorState::File(_) | InspectorState::Folder(_))
+            ) =>
+            {
                 s.step_inspector_file(-1, tx);
                 true
             }
-            "]" if matches!(s.inspector, Some(InspectorState::File(_))) => {
+            "]" if matches!(
+                s.inspector,
+                Some(InspectorState::File(_) | InspectorState::Folder(_))
+            ) =>
+            {
                 s.step_inspector_file(1, tx);
                 true
             }
-            "d" | "D" if matches!(s.inspector, Some(InspectorState::File(_))) => {
+            "/" if matches!(s.inspector, Some(InspectorState::Folder(_))) => {
+                tx.focus_in("folder-search-wrap", "input", true);
+                true
+            }
+            "d" | "D"
+                if matches!(
+                    s.inspector,
+                    Some(InspectorState::File(_) | InspectorState::Folder(_))
+                ) =>
+            {
                 s.cycle_inspector_diff_base();
                 true
             }

@@ -87,6 +87,9 @@ pub fn build_file_body(s: &AppState, fi: &FileInspectorState, kit: &Kit, pal: &P
                 |st: &mut AppState| st.active_diff_state_mut(),
             )
             .key(format!("diff-view-{}", fi.path))
+            .header_height(0.0)
+            .scroll_bar(true)
+            .focusable(true)
             .annotation(move |st: &AppState, anno: &Annotation| {
                 let label = st
                     .active_file_inspector()
@@ -134,6 +137,7 @@ pub fn build_file_body(s: &AppState, fi: &FileInspectorState, kit: &Kit, pal: &P
         FileViewTab::Markdown => {
             let src = data.content.as_deref().unwrap_or("");
             col()
+                .key(format!("md-scroll-{}", fi.path))
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
@@ -146,7 +150,11 @@ pub fn build_file_body(s: &AppState, fi: &FileInspectorState, kit: &Kit, pal: &P
                 .content_rc
                 .clone()
                 .unwrap_or_else(|| Rc::from(data.content.as_deref().unwrap_or("")));
-            let mut cv = CodeView::shared(src).selectable(true);
+            let mut cv = CodeView::shared(src)
+                .plain()
+                .by_line(true)
+                .selectable(true)
+                .scroll_bar(true);
             if let Some(ref lang) = data.language {
                 cv = cv.language(lang.as_str());
             }
@@ -154,6 +162,7 @@ pub fn build_file_body(s: &AppState, fi: &FileInspectorState, kit: &Kit, pal: &P
                 cv = cv.active_line(Some(last_touch.line_start.saturating_sub(1) as usize));
             }
             col()
+                .key(format!("code-scroll-{}", fi.path))
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)

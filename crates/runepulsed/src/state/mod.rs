@@ -214,11 +214,13 @@ impl AppState {
     }
 
     pub async fn files_under_prefix(&self, root_str: &str) -> HashMap<String, FileNode> {
+        let root_trim = root_str.trim_end_matches('/');
+        let prefix = format!("{root_trim}/");
         let inner = self.inner.read().await;
         inner
             .files
             .iter()
-            .filter(|(k, _)| k.starts_with(root_str))
+            .filter(|(k, _)| k.as_str() == root_trim || k.starts_with(&prefix))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
     }

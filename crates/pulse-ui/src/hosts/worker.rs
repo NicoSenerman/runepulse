@@ -19,7 +19,10 @@ pub enum WorkerCmd {
     },
     FetchTree {
         host_id: String,
-        path: String,
+        root_path: String,
+        subdir_rel: Option<String>,
+        depth: usize,
+        request_gen: u64,
     },
     FocusHerdr {
         host_id: String,
@@ -230,50 +233,80 @@ fn run_rpc_worker(
                 path,
                 diff_base,
             } => {
-                let Some(host) = hosts.iter().find(|h| h.id == host_id) else {
+                let Some(host) = hosts.iter().find(|h| h.id == host_id).cloned() else {
                     continue;
                 };
-                let diff_q = match diff_base {
-                    DiffBase::Session => "session",
-                    DiffBase::Head => "head",
-                    DiffBase::Turn => "turn",
-                };
-                let url = format!(
-                    "{}/file?path={}&diff={diff_q}",
-                    host.url.trim_end_matches('/'),
-                    url_encode_query(&path)
-                );
-                let req = build_get(&url, host.bearer_token.as_deref());
-                let result = client
-                    .send(&req)
-                    .ok()
-                    .filter(|r| r.status() == 200)
-                    .and_then(|r| read_body_capped(r, 4 * 1024 * 1024))
-                    .and_then(|b| serde_json::from_slice::<FileInspectResponse>(&b).ok());
+                let handle_c = handle.clone();
+                std::thread::spawn(move || {
+                    let client = http_client(8);
+                    let diff_q = match diff_base {
+                        DiffBase::Session => "session",
+                        DiffBase::Head => "head",
+                        DiffBase::Turn => "turn",
+                    };
+                    let url = format!(
+                        "{}/file?path={}&diff={diff_q}",
+                        host.url.trim_end_matches('/'),
+                        url_encode_query(&path)
+                    );
+                    let req = build_get(&url, host.bearer_token.as_deref());
+                    let result = client
+                        .send(&req)
+                        .ok()
+                        .filter(|r| r.status() == 200)
+                        .and_then(|r| read_body_capped(r, 4 * 1024 * 1024))
+                        .and_then(|b| serde_json::from_slice::<FileInspectResponse>(&b).ok());
 
-                handle.update(move |st, _tx| {
-                    st.apply_file_inspect(&host_id, &path, diff_base, result);
+                    handle_c.update(move |st, _tx| {
+                        st.apply_file_inspect(&host_id, &path, diff_base, result);
+                    });
                 });
             }
-            WorkerCmd::FetchTree { host_id, path } => {
-                let Some(host) = hosts.iter().find(|h| h.id == host_id) else {
+            WorkerCmd::FetchTree {
+                host_id,
+                root_path,
+                subdir_rel,
+                depth,
+                request_gen,
+            } => {
+                let Some(host) = hosts.iter().find(|h| h.id == host_id).cloned() else {
                     continue;
                 };
-                let url = format!(
-                    "{}/tree?path={}&depth=3",
-                    host.url.trim_end_matches('/'),
-                    url_encode_query(&path)
-                );
-                let req = build_get(&url, host.bearer_token.as_deref());
-                let result = client
-                    .send(&req)
-                    .ok()
-                    .filter(|r| r.status() == 200)
-                    .and_then(|r| read_body_capped(r, 2 * 1024 * 1024))
-                    .and_then(|b| serde_json::from_slice::<TreeResponse>(&b).ok());
+                let handle_c = handle.clone();
+                std::thread::spawn(move || {
+                    let client = http_client(8);
+                    let target_path = match subdir_rel.as_deref() {
+                        Some(sub) if !sub.trim_matches('/').is_empty() => format!(
+                            "{}/{}",
+                            root_path.trim_end_matches('/'),
+                            sub.trim_matches('/')
+                        ),
+                        _ => root_path.clone(),
+                    };
+                    let url = format!(
+                        "{}/tree?path={}&depth={depth}",
+                        host.url.trim_end_matches('/'),
+                        url_encode_query(&target_path)
+                    );
+                    let req = build_get(&url, host.bearer_token.as_deref());
+                    let result = client
+                        .send(&req)
+                        .ok()
+                        .filter(|r| r.status() == 200)
+                        .and_then(|r| read_body_capped(r, 4 * 1024 * 1024))
+                        .and_then(|b| serde_json::from_slice::<TreeResponse>(&b).ok());
 
-                handle.update(move |st, _tx| {
-                    st.apply_tree_inspect(&host_id, &path, result);
+                    handle_c.update(move |st, tx| {
+                        st.apply_tree_inspect(
+                            &host_id,
+                            &root_path,
+                            subdir_rel.as_deref(),
+                            depth,
+                            request_gen,
+                            result,
+                            tx,
+                        );
+                    });
                 });
             }
             WorkerCmd::FocusHerdr {

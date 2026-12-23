@@ -299,6 +299,16 @@ pub struct TreeEntry {
     pub last_touched_ms: Option<u64>,
     pub last_action: Option<PulseAction>,
     pub redacted: bool,
+    #[serde(default)]
+    pub has_children: bool,
+    #[serde(default)]
+    pub line_count: Option<u32>,
+    #[serde(default)]
+    pub baseline_line_count: Option<u32>,
+    #[serde(default)]
+    pub clone_count: u16,
+    #[serde(default, skip_serializing_if = "FileSignals::is_empty")]
+    pub signals: FileSignals,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -306,6 +316,8 @@ pub struct TreeResponse {
     pub host: String,
     pub root: String,
     pub entries: Vec<TreeEntry>,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
