@@ -1,7 +1,9 @@
 pub mod camera;
 pub mod canvas;
+pub mod chrome;
 pub mod labels;
 pub mod layout;
 pub mod metrics;
 pub mod nodes;
+pub mod orb_drag;
 pub mod well;

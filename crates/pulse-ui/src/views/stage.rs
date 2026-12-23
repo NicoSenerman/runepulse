@@ -7,7 +7,8 @@ use crate::state::selectors::{
     compute_host_summary, current_inspected_matched_id, filter_live_files,
 };
 use crate::state::{
-    AppState, HostConnStatus, HostRuntime, InspectorState, SelectedHost, ViewMode, now_ms,
+    AppState, HostConnStatus, HostRuntime, InspectorState, SelectedHost, StageFilter, ViewMode,
+    now_ms,
 };
 use crate::theme::{Palette, TYPE_HERO, TYPE_HUD, TYPE_MICRO, TYPE_MONO, TYPE_REPO};
 use crate::views::agent_chip::build_agent_chip;
@@ -223,7 +224,7 @@ fn build_all_hosts_stage(ctx: StageRenderCtx<'_>) -> El {
 
 fn build_single_host_stage(ctx: StageRenderCtx<'_>, h: &HostRuntime) -> El {
     let visible_files = filter_live_files(ctx.s, h, ctx.now);
-    if visible_files.is_empty() {
+    if visible_files.is_empty() && ctx.s.filter == StageFilter::All {
         return build_empty_live_stage(ctx, h);
     }
     if ctx.s.view_mode == ViewMode::Agents {

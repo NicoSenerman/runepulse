@@ -116,6 +116,57 @@ pub struct RepoDragMotion {
     pub released_ms: Option<u64>,
 }
 
+/// Saved manual placement for an orb inside its repo well, stored in normalized
+/// well-center-relative coordinates `[(x - well_cx) / base_r, (y - well_cy) / base_r]`
+/// so organized clusters survive live `FilePulse` repacks and docked-inspector resizes.
+#[derive(Clone, Copy, Debug)]
+pub struct OrbPlacement {
+    pub rel: [f32; 2],
+    /// True for orbs the user explicitly dragged or reeled in via rubber-band clone bonds;
+    /// false for bystanders merely parted aside.
+    pub organized: bool,
+}
+
+/// Live elastic drag state for pulling an individual file orb + its rubber-band clone cluster.
+#[derive(Clone, Debug)]
+pub struct OrbDragState {
+    pub host_id: String,
+    pub repo_root: String,
+    pub path: String,
+    pub dragging: bool,
+    pub moved: bool,
+    pub vel: [f32; 2],
+    pub last_step_ms: u64,
+    pub origin_placements: HashMap<String, OrbPlacement>,
+    pub cluster_paths: Vec<String>,
+    pub edge_tension: HashMap<(String, String), f32>,
+    /// Live per-orb momentum velocities `(file_path -> [vx, vy] world px/s)` for elastic rubber-band physics.
+    pub orb_vel: HashMap<String, [f32; 2]>,
+    /// Peak elastic tension `[0..1]` at release used to scale Rune rebound spring bounce.
+    pub release_tension: f32,
+    pub released_ms: Option<u64>,
+    /// Shared Rune shader clock `tx.t() as f32` at release for smooth GPU tension decay.
+    pub released_t: Option<f32>,
+}
+
+impl OrbDragState {
+    pub fn tension_for_pair(&self, a: &str, b: &str) -> f32 {
+        let key = if a <= b {
+            (a.to_string(), b.to_string())
+        } else {
+            (b.to_string(), a.to_string())
+        };
+        self.edge_tension.get(&key).copied().unwrap_or(0.0)
+    }
+
+    pub fn max_tension_for(&self, path: &str) -> f32 {
+        self.edge_tension
+            .iter()
+            .filter_map(|((a, b), &t)| (a == path || b == path).then_some(t))
+            .fold(0.0_f32, f32::max)
+    }
+}
+
 pub struct AppState {
     pub hosts: Vec<HostRuntime>,
     pub all_camera: OrbitCamera,
@@ -128,13 +179,17 @@ pub struct AppState {
     pub docked_split: bool,
     pub split_ratio_h: f32,
     pub split_ratio_v: f32,
-    pub hovered_agent: Option<(String, String)>,
+    pub hovered_agents: Option<(String, Vec<String>)>,
     pub hovered_file: Option<(String, String)>,
     pub focused_repo: Option<(String, String)>,
     /// Per-repo manual drag offsets `(host_id, repo_root) -> [dx, dy]` in canvas world points.
     pub repo_offsets: HashMap<(String, String), [f32; 2]>,
     /// Live drag velocity & post-release wobble state for jelly bubble physics.
     pub repo_drag_motion: HashMap<(String, String), RepoDragMotion>,
+    /// Per-file manual orb placements `(host_id, file_path) -> OrbPlacement` in normalized well coords.
+    pub orb_offsets: HashMap<(String, String), OrbPlacement>,
+    /// Active / recently-released file orb rubber-band drag state.
+    pub orb_drag: Option<OrbDragState>,
     pub help_open: bool,
     pub spotlight_away: bool,
     pub last_interaction_ms: u64,
@@ -177,11 +232,13 @@ impl AppState {
             docked_split: true,
             split_ratio_h: 0.54,
             split_ratio_v: 0.46,
-            hovered_agent: None,
+            hovered_agents: None,
             hovered_file: None,
             focused_repo: None,
             repo_offsets: HashMap::new(),
             repo_drag_motion: HashMap::new(),
+            orb_offsets: HashMap::new(),
+            orb_drag: None,
             help_open: false,
             spotlight_away: false,
             last_interaction_ms: now_ms(),
@@ -258,10 +315,60 @@ impl AppState {
         if let Some(hid) = host_filter {
             self.repo_offsets.retain(|(h, _), _| h != &hid);
             self.repo_drag_motion.retain(|(h, _), _| h != &hid);
+            self.orb_offsets.retain(|(h, _), _| h != &hid);
+            if self.orb_drag.as_ref().is_some_and(|d| d.host_id == hid) {
+                self.orb_drag = None;
+            }
         } else {
             self.repo_offsets.clear();
             self.repo_drag_motion.clear();
+            self.orb_offsets.clear();
+            self.orb_drag = None;
         }
         self.active_camera_mut().reset();
+    }
+
+    /// Springs all manually pulled orbs inside a single repo back to their natural packed positions.
+    pub fn reset_repo_orb_offsets(&mut self, host_id: &str, repo_root: &str, tx: &mut Tx) {
+        let paths: Vec<String> = self
+            .host_index(host_id)
+            .map(|idx| {
+                self.hosts[idx]
+                    .files
+                    .iter()
+                    .filter(|f| f.repo_root == repo_root)
+                    .map(|f| f.path.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let path_set: std::collections::HashSet<&str> = paths.iter().map(String::as_str).collect();
+        self.orb_offsets
+            .retain(|(h, p), _| !(h == host_id && path_set.contains(p.as_str())));
+        self.touch_interaction();
+        if self.reduced_motion {
+            self.orb_drag = None;
+            tx.instant();
+        } else {
+            let now = now_ms();
+            self.orb_drag = Some(OrbDragState {
+                host_id: host_id.to_string(),
+                repo_root: repo_root.to_string(),
+                path: String::new(),
+                dragging: false,
+                moved: false,
+                vel: [0.0, 0.0],
+                last_step_ms: now,
+                origin_placements: HashMap::new(),
+                // Keep `cluster_paths` empty on Tidy reset so all orbs spring home smoothly
+                // without falsely flashing violet clone-selection rings on every file.
+                cluster_paths: Vec::new(),
+                edge_tension: HashMap::new(),
+                orb_vel: HashMap::new(),
+                release_tension: 0.18,
+                released_ms: Some(now),
+                released_t: Some(tx.t() as f32),
+            });
+            tx.animated();
+        }
     }
 }

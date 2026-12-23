@@ -42,7 +42,7 @@ pub fn build_help_overlay(_s: &AppState, pal: &Palette, effective_vp: [f32; 2]) 
             (pal.read_cyan, "— Agent beam", false),
             (pal.delete_coral, "Stutter = loop", false),
         ],
-        "Dotted violet chord links files sharing copied code (zoom in for line count). Beams stutter coral on retry loops.",
+        "Dotted violet chord links files sharing copied code. Drag any orb to organize — violet clone bonds reel twins in like rubber bands.",
         pal,
     );
     let c_thrash = signal_card(

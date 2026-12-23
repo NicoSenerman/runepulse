@@ -171,7 +171,7 @@ pub fn place_global_labels(
     canvas_h: f32,
     is_focused: bool,
 ) {
-    place_global_labels_for_zoom(wells, stage_w, canvas_h, is_focused, 1.0);
+    place_global_labels_for_zoom(wells, stage_w, canvas_h, is_focused, 1.0, false);
 }
 
 /// Camera-aware collision-proof nameplate placer across all repo wells.
@@ -185,8 +185,16 @@ pub fn place_global_labels_for_zoom(
     canvas_h: f32,
     is_focused: bool,
     zoom_scale: f32,
+    cull_viewport: bool,
 ) {
     let mut obstacles: Vec<Rect> = Vec::new();
+    // Reserve the bottom-right zoom HUD pill so nameplates never land behind it.
+    obstacles.push(Rect::from_xywh(
+        (stage_w - 188.0).max(0.0),
+        (canvas_h - 46.0).max(0.0),
+        188.0,
+        46.0,
+    ));
     for w in wells.iter() {
         if w.crest_x + w.crest_w > -12.0
             && w.crest_x < stage_w + 12.0
@@ -234,7 +242,7 @@ pub fn place_global_labels_for_zoom(
     }
     order.sort_by(|a, b| b.2.total_cmp(&a.2));
 
-    let zoomed_view = (zoom_scale - 1.0).abs() > 0.01;
+    let zoomed_view = cull_viewport || (zoom_scale - 1.0).abs() > 0.01;
     for (wi, oi, _) in order {
         let well_r = wells[wi].radius;
         let well_sparse = wells[wi].orbs.len() <= 8 || zoom_scale >= 1.35;
@@ -341,6 +349,10 @@ pub fn well_label_budget_for_zoom(
     is_focused: bool,
     zoom_scale: f32,
 ) -> usize {
+    if zoom_scale < 0.85 {
+        let overview_cap = if well_radius < 110.0 { 2 } else { 4 };
+        return orb_count.min(overview_cap);
+    }
     if orb_count <= 8 {
         return orb_count;
     }

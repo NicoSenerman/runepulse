@@ -12,6 +12,8 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
     let intensity = rune_param(9u);
     let animated = rune_param(10u);
     let mode = rune_param(11u);
+    let tension = clamp(rune_param(12u), 0.0, 1.0);
+    let release_t = rune_param(13u);
 
     let px = in.uv * sz;
 
@@ -41,12 +43,20 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
     let end_fade = smoothstep(0.0, 0.08, best_t) * smoothstep(1.0, 0.90, best_t);
 
     if (mode > 1.5) {
-        // Dotted harmonic clone chord
-        let dots = smoothstep(0.15, 0.65, sin(best_t * 56.0));
-        let line = exp(-pow(best_d / 1.1, 2.0)) * (0.28 + 0.72 * dots);
-        let aura = exp(-best_d * 0.36) * 0.18;
-        let alpha = clamp((line + aura) * end_fade * intensity, 0.0, 0.92);
-        return rune_from_srgb(vec4<f32>(clamp(tint, vec3<f32>(0.0), vec3<f32>(1.0)), alpha));
+        // Dotted harmonic clone chord; tightens into a luminous elastic rubber band under tension
+        // and smoothly relaxes on GPU after release without 1-frame snapping.
+        let eff_tension = tension * select(1.0, exp(-max(u_rune.time - release_t, 0.0) * 6.5), release_t >= 0.0);
+        let chord_len = max(length(p1 - p0) + length(p2 - p1), 24.0);
+        let pitch = mix(11.0, 18.0, eff_tension);
+        let phase = select(0.0, u_rune.time * 7.5, animated > 0.5);
+        let dots = smoothstep(0.15, 0.65, sin(best_t * chord_len / pitch * 6.2831853 - phase));
+        let dot_blend = mix(0.28 + 0.72 * dots, 0.80 + 0.20 * dots, eff_tension);
+        let thickness = mix(1.10, 2.15, eff_tension);
+        let line = exp(-pow(best_d / thickness, 2.0)) * dot_blend;
+        let aura = exp(-best_d * mix(0.36, 0.22, eff_tension)) * mix(0.18, 0.44, eff_tension);
+        let alpha = clamp((line + aura) * end_fade * intensity, 0.0, 0.96);
+        let col = mix(tint, vec3<f32>(0.96, 0.88, 1.0), eff_tension * 0.46);
+        return rune_from_srgb(vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), alpha));
     }
 
     let core = exp(-pow(best_d / 1.15, 2.0)) * 0.62;

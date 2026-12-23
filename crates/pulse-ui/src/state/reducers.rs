@@ -120,15 +120,49 @@ impl AppState {
     }
 
     pub fn set_hovered_agent(&mut self, host_id: &str, agent_id: &str, inside: bool) {
+        self.set_hovered_agents(host_id, &[agent_id.to_string()], inside);
+    }
+
+    pub fn set_hovered_agents(&mut self, host_id: &str, agent_ids: &[String], inside: bool) {
         if inside {
-            self.hovered_agent = Some((host_id.to_string(), agent_id.to_string()));
+            self.hovered_agents = Some((host_id.to_string(), agent_ids.to_vec()));
         } else if self
-            .hovered_agent
+            .hovered_agents
             .as_ref()
-            .is_some_and(|(h, a)| h == host_id && a == agent_id)
+            .is_some_and(|(h, ids)| h == host_id && ids.as_slice() == agent_ids)
         {
-            self.hovered_agent = None;
+            self.hovered_agents = None;
         }
+    }
+
+    pub fn is_agent_hovered(&self, host_id: &str, agent_id: &str) -> bool {
+        self.hovered_agents
+            .as_ref()
+            .is_some_and(|(h, ids)| h == host_id && ids.iter().any(|a| a == agent_id))
+    }
+
+    pub fn any_agent_hovered(&self) -> bool {
+        self.hovered_agents.is_some()
+    }
+
+    pub fn focus_repo(&mut self, host_id: String, repo_root: String, tx: &mut Tx) {
+        self.touch_interaction();
+        if let Some(idx) = self.host_index(&host_id) {
+            self.hosts[idx].camera.reset();
+        }
+        tx.animated();
+        self.focused_repo = Some((host_id, repo_root));
+    }
+
+    pub fn clear_focused_repo(&mut self, tx: &mut Tx) {
+        self.touch_interaction();
+        if let Some((ref hid, _)) = self.focused_repo
+            && let Some(idx) = self.host_index(hid)
+        {
+            self.hosts[idx].camera.reset();
+        }
+        tx.animated();
+        self.focused_repo = None;
     }
 
     pub fn set_host_status(&mut self, host_id: &str, status: HostConnStatus) {
@@ -253,13 +287,23 @@ impl AppState {
             self.nudge_copied_ms = None;
             nudge_expired = true;
         }
+        let repo_drag_before = self.repo_drag_motion.len();
         self.repo_drag_motion.retain(|_, m| {
             m.dragging
                 || m.released_ms
                     .is_some_and(|ts| now.saturating_sub(ts) < 1_200)
         });
+        let mut drag_expired = self.repo_drag_motion.len() != repo_drag_before;
+        if self.orb_drag.as_ref().is_some_and(|m| {
+            !m.dragging
+                && m.released_ms
+                    .is_some_and(|ts| now.saturating_sub(ts) >= 1_200)
+        }) {
+            self.orb_drag = None;
+            drag_expired = true;
+        }
         if self.frozen {
-            return nudge_expired;
+            return nudge_expired || drag_expired;
         }
         self.cooldown_ticks = self.cooldown_ticks.wrapping_add(1);
         let mut any_fresh = false;
@@ -292,7 +336,30 @@ impl AppState {
                 pruned_any = true;
             }
         }
+        if pruned_any && (!self.orb_offsets.is_empty() || !self.repo_offsets.is_empty()) {
+            let live_files: std::collections::HashSet<(String, String)> = self
+                .hosts
+                .iter()
+                .flat_map(|h| {
+                    h.files
+                        .iter()
+                        .map(move |f| (h.config.id.clone(), f.path.clone()))
+                })
+                .collect();
+            self.orb_offsets.retain(|k, _| live_files.contains(k));
+            let live_repos: std::collections::HashSet<(String, String)> = self
+                .hosts
+                .iter()
+                .flat_map(|h| {
+                    h.files
+                        .iter()
+                        .map(move |f| (h.config.id.clone(), f.repo_root.clone()))
+                })
+                .collect();
+            self.repo_offsets.retain(|k, _| live_repos.contains(k));
+        }
         let should_redraw = nudge_expired
+            || drag_expired
             || pruned_any
             || any_fresh
             || (any_hot && self.cooldown_ticks.is_multiple_of(3))

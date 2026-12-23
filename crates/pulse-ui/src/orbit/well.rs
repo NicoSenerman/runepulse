@@ -5,12 +5,16 @@ use rune::tok::motion;
 use rune::{Color, Cursor, Drag, El, Phase, Spring, Transition, Tx, el, row, text};
 
 use crate::format::{middle_truncate, repo_matched_id};
+use crate::orbit::chrome::CrestMode;
 use crate::orbit::layout::{PlacedAgentBeacon, PlacedOrb, PlacedRepoWell, PlacedSector};
 use crate::orbit::metrics::{action_heat_rgb, compute_heat, is_bloated_alarm};
 use crate::shaders::{AgentTetherUniforms, CurveMode, RepoMembraneUniforms};
 use crate::state::selectors::RepoBucket;
 use crate::state::{AppState, HostRuntime, RepoDragMotion, now_ms};
-use crate::theme::{Palette, TYPE_MICRO, TYPE_MONO, TYPE_MONO_NUM, TYPE_REPO, rgb_to_color};
+use crate::theme::{
+    Palette, TYPE_FILE, TYPE_HUD_BOLD, TYPE_MICRO, TYPE_MONO, TYPE_MONO_NUM, TYPE_REPO,
+    rgb_to_color,
+};
 use crate::views::stage::StageRenderCtx;
 use crate::widgets::status_dot;
 
@@ -225,14 +229,36 @@ pub fn add_repo_well_layer(
             });
     }
 
+    let crest_mode = well.crest_mode;
+    let is_overview = crest_mode == CrestMode::Overview;
+    let is_compact = crest_mode == CrestMode::Compact;
+
     let hid_focus = host_id.clone();
     let rp_focus = root_owned.clone();
     let mut crest = row()
         .key(format!("crest-{host_id}-{root_owned}"))
         .items_center()
-        .gap(8.0)
-        .px(10.0)
-        .py(5.0)
+        .gap(if is_overview {
+            6.0
+        } else if is_compact {
+            6.5
+        } else {
+            8.0
+        })
+        .px(if is_overview {
+            8.0
+        } else if is_compact {
+            8.5
+        } else {
+            10.0
+        })
+        .py(if is_overview {
+            3.5
+        } else if is_compact {
+            4.0
+        } else {
+            5.0
+        })
         .radius(pal.radii.pill)
         .fill(pal.tint(pal.surface, if pal.dark { 0.96 } else { 0.98 }))
         .border(
@@ -245,7 +271,7 @@ pub fn add_repo_well_layer(
                 pal.tint(hottest_col, if max_heat > 0.55 { 0.48 } else { 0.28 })
             },
         );
-    if !ctx.in_all_zone {
+    if !ctx.in_all_zone && !is_focused && !is_overview {
         let hid_crest_drag = host_id.clone();
         let rp_crest_drag = root_owned.clone();
         crest = crest
@@ -263,35 +289,64 @@ pub fn add_repo_well_layer(
                 pal.tint(pal.fg_dim, 0.72)
             }));
     }
-    crest = crest.child(
-        row()
-            .items_center()
-            .gap(7.0)
-            .px(3.0)
-            .py(1.0)
-            .radius(pal.radii.control)
-            .hover_fill(pal.tint(pal.surface_alt, 0.85))
+    let name_cap = if is_overview || is_compact { 18 } else { 22 };
+    let name_font = if is_overview {
+        TYPE_HUD_BOLD
+    } else if is_compact {
+        TYPE_FILE
+    } else {
+        TYPE_REPO
+    };
+    if is_overview {
+        // In zoomed-out Overview mode, the entire compact radar pill is a crisp focus trigger.
+        crest = crest
+            .hover_fill(pal.surface_elevated)
             .press_scale(0.97)
             .motion(motion::SNAP)
-            .on_press(move |st: &mut AppState| {
+            .on_press(move |st: &mut AppState, tx: &mut Tx| {
                 if is_focused {
-                    st.focused_repo = None;
+                    st.clear_focused_repo(tx);
                 } else {
-                    st.focused_repo = Some((hid_focus.clone(), rp_focus.clone()));
+                    st.focus_repo(hid_focus.clone(), rp_focus.clone(), tx);
                 }
             })
-            .child(status_dot(7.0, hottest_col))
+            .child(status_dot(6.0, hottest_col))
             .child(
-                text(middle_truncate(&repo_name, 22))
-                    .font(TYPE_REPO)
+                text(middle_truncate(&repo_name, name_cap))
+                    .font(name_font)
                     .color(pal.fg),
-            ),
-    );
+            );
+    } else {
+        crest = crest.child(
+            row()
+                .items_center()
+                .gap(7.0)
+                .px(3.0)
+                .py(1.0)
+                .radius(pal.radii.control)
+                .hover_fill(pal.tint(pal.surface_alt, 0.85))
+                .press_scale(0.97)
+                .motion(motion::SNAP)
+                .on_press(move |st: &mut AppState, tx: &mut Tx| {
+                    if is_focused {
+                        st.clear_focused_repo(tx);
+                    } else {
+                        st.focus_repo(hid_focus.clone(), rp_focus.clone(), tx);
+                    }
+                })
+                .child(status_dot(7.0, hottest_col))
+                .child(
+                    text(middle_truncate(&repo_name, name_cap))
+                        .font(name_font)
+                        .color(pal.fg),
+                ),
+        );
+    }
     if pal.radii.pill > 0.0 {
         crest = crest.continuous_corners();
     }
 
-    let show_branch = !branch.is_empty() && well.radius >= 165.0;
+    let show_branch = crest_mode == CrestMode::Full && !branch.is_empty() && well.radius >= 165.0;
     if show_branch {
         let sb = if branch.chars().count() > 16 {
             format!("{}…", branch.chars().take(15).collect::<String>())
@@ -301,26 +356,33 @@ pub fn add_repo_well_layer(
         crest = crest.child(text(format!("⎇ {sb}")).font(TYPE_MONO).color(pal.muted));
     }
     if !bucket.mutations.is_empty() {
-        crest = crest.child(
-            text(format!("{} edited", bucket.mutations.len()))
-                .font(TYPE_MONO)
-                .color(pal.fg_dim),
-        );
+        let cnt_txt = if is_overview {
+            format!("{}", bucket.mutations.len())
+        } else {
+            format!("{} edited", bucket.mutations.len())
+        };
+        crest = crest.child(text(cnt_txt).font(TYPE_MONO).color(pal.fg_dim));
     } else if !bucket.reads.is_empty() {
-        crest = crest.child(
-            text(format!("{} read", bucket.reads.len()))
-                .font(TYPE_MONO)
-                .color(pal.read_cyan),
-        );
+        let cnt_txt = if is_overview {
+            format!("{}r", bucket.reads.len())
+        } else {
+            format!("{} read", bucket.reads.len())
+        };
+        crest = crest.child(text(cnt_txt).font(TYPE_MONO).color(pal.read_cyan));
     }
     if bloated_count > 0 {
+        let bloat_txt = if crest_mode == CrestMode::Full {
+            format!("▲ {bloated_count} >400L")
+        } else {
+            format!("▲ {bloated_count}")
+        };
         crest = crest.child(
-            text(format!("▲ {bloated_count} >400L"))
+            text(bloat_txt)
                 .font(TYPE_MONO_NUM)
                 .color(pal.bloat_color(max_lines)),
         );
     }
-    if well.hidden_labels > 0 {
+    if !is_overview && well.hidden_labels > 0 {
         let hid_more = host_id.clone();
         let rp_more = root_owned.clone();
         let mid_more = repo_mid.clone();
@@ -343,17 +405,22 @@ pub fn add_repo_well_layer(
                             tx,
                         );
                     } else {
-                        st.focused_repo = Some((hid_more.clone(), rp_more.clone()));
+                        st.focus_repo(hid_more.clone(), rp_more.clone(), tx);
                     }
                 })
                 .child(
-                    text(format!("+{} more", well.hidden_labels))
-                        .font(TYPE_MONO)
-                        .color(pal.fg_dim),
+                    text(if is_compact {
+                        format!("+{}", well.hidden_labels)
+                    } else {
+                        format!("+{} more", well.hidden_labels)
+                    })
+                    .font(TYPE_MONO)
+                    .color(pal.fg_dim),
                 ),
         );
     }
-    if let Some(&(bulk_count, bulk_ts)) = h.bulk_notices.get(&well.root)
+    if !is_overview
+        && let Some(&(bulk_count, bulk_ts)) = h.bulk_notices.get(&well.root)
         && ctx.now.saturating_sub(bulk_ts) <= 20_000
     {
         crest = crest.child(
@@ -369,32 +436,64 @@ pub fn add_repo_well_layer(
                 ),
         );
     }
-    let mut tree_btn = row()
-        .key(format!("tree-btn-{host_id}-{root_owned}"))
-        .px(7.0)
-        .py(2.0)
-        .radius(pal.radii.control)
-        .fill(pal.tint(pal.surface_alt, if pal.dark { 0.65 } else { 0.78 }))
-        .border(1.0, pal.panel_outline)
-        .hover_fill(pal.surface_elevated)
-        .press_scale(0.96)
-        .motion(motion::SNAP)
-        .on_press({
-            let hid = host_id.clone();
-            let rp = root_owned.clone();
-            let mid = repo_mid.clone();
-            move |st: &mut AppState, tx: &mut Tx| {
-                st.open_folder_inspector(hid.clone(), rp.clone(), mid.clone(), tx);
-            }
-        })
-        .child(text("Tree ↗").font(TYPE_MONO).color(pal.fg_dim));
-    if ctx.inspected_id != Some(repo_mid.as_str()) {
-        tree_btn = tree_btn
-            .matched(repo_mid)
-            .matched_in_place()
-            .matched_motion(motion::MORPH);
+    let has_repo_orb_offsets = !ctx.in_all_zone
+        && well.orbs.iter().any(|o| {
+            ctx.s
+                .orb_offsets
+                .contains_key(&(host_id.clone(), o.path.clone()))
+        });
+    if has_repo_orb_offsets {
+        let hid_tidy = host_id.clone();
+        let rp_tidy = root_owned.clone();
+        crest = crest.child(
+            row()
+                .key(format!("tidy-btn-{host_id}-{root_owned}"))
+                .px(6.5)
+                .py(2.0)
+                .radius(pal.radii.control)
+                .fill(pal.tint(pal.search_violet, 0.16))
+                .border(1.0, pal.tint(pal.search_violet, 0.50))
+                .hover_fill(pal.tint(pal.search_violet, 0.28))
+                .press_scale(0.96)
+                .motion(motion::SNAP)
+                .on_press(move |st: &mut AppState, tx: &mut Tx| {
+                    st.reset_repo_orb_offsets(&hid_tidy, &rp_tidy, tx);
+                })
+                .child(text("↺ Tidy").font(TYPE_MONO).color(pal.search_violet)),
+        );
     }
-    crest = crest.child(tree_btn);
+    if !is_overview {
+        let mut tree_btn = row()
+            .key(format!("tree-btn-{host_id}-{root_owned}"))
+            .px(if is_compact { 5.5 } else { 7.0 })
+            .py(2.0)
+            .radius(pal.radii.control)
+            .fill(pal.tint(pal.surface_alt, if pal.dark { 0.65 } else { 0.78 }))
+            .border(1.0, pal.panel_outline)
+            .hover_fill(pal.surface_elevated)
+            .press_scale(0.96)
+            .motion(motion::SNAP)
+            .on_press({
+                let hid = host_id.clone();
+                let rp = root_owned.clone();
+                let mid = repo_mid.clone();
+                move |st: &mut AppState, tx: &mut Tx| {
+                    st.open_folder_inspector(hid.clone(), rp.clone(), mid.clone(), tx);
+                }
+            })
+            .child(
+                text(if is_compact { "↗" } else { "Tree ↗" })
+                    .font(TYPE_MONO)
+                    .color(pal.fg_dim),
+            );
+        if ctx.inspected_id != Some(repo_mid.as_str()) {
+            tree_btn = tree_btn
+                .matched(repo_mid)
+                .matched_in_place()
+                .matched_motion(motion::MORPH);
+        }
+        crest = crest.child(tree_btn);
+    }
 
     let crest_wrap = el()
         .key(format!("crest-wrap-{host_id}-{root_owned}"))
@@ -486,9 +585,31 @@ pub fn build_agent_tether(
                 intensity,
                 animated,
                 mode,
+                tension: 0.0,
+                release_t: -1.0,
             }
             .build(),
         )
+}
+
+/// Computes quadratic Bézier control point for a clone chord (shared by chord shader and pill).
+pub fn clone_chord_ctrl(
+    a: &PlacedOrb,
+    b: &PlacedOrb,
+    well: &PlacedRepoWell,
+    tension: f32,
+    drag_vel: [f32; 2],
+) -> (f32, f32) {
+    let t_clamped = tension.clamp(0.0, 1.0);
+    let mid_x = (a.cx + b.cx) * 0.5;
+    let mid_y = (a.cy + b.cy) * 0.5;
+    let sag = 0.22 * (1.0 - t_clamped * 0.86);
+    let bow_x = (-drag_vel[0] * 0.012 * t_clamped).clamp(-14.0, 14.0);
+    let bow_y = (-drag_vel[1] * 0.012 * t_clamped).clamp(-14.0, 14.0);
+    (
+        mid_x + (well.cx - mid_x) * sag + bow_x,
+        mid_y + (well.cy - mid_y) * sag + bow_y,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -499,15 +620,20 @@ pub fn build_clone_chord(
     well: &PlacedRepoWell,
     rgb: [f32; 3],
     intensity: f32,
+    tension: f32,
+    release_t: f32,
+    drag_vel: [f32; 2],
+    animate_gpu: bool,
     frame_spring: Spring,
     z_lift: i16,
 ) -> El {
-    let mid_x = (a.cx + b.cx) * 0.5;
-    let mid_y = (a.cy + b.cy) * 0.5;
-    let ctrl_x = mid_x + (well.cx - mid_x) * 0.22;
-    let ctrl_y = mid_y + (well.cy - mid_y) * 0.22;
+    let t_clamped = tension.clamp(0.0, 1.0);
+    // Ease Bézier geometry back to resting sag immediately on release (`release_t >= 0.0`)
+    // while keeping peak `t_clamped` for the GPU shader's smooth exponential glow decay.
+    let sag_tension = if release_t >= 0.0 { 0.0 } else { t_clamped };
+    let (ctrl_x, ctrl_y) = clone_chord_ctrl(a, b, well, sag_tension, drag_vel);
 
-    let pad = 12.0;
+    let pad = 16.0;
     let min_x = a.cx.min(b.cx).min(ctrl_x) - pad;
     let min_y = a.cy.min(b.cy).min(ctrl_y) - pad;
     let max_x = a.cx.max(b.cx).max(ctrl_x) + pad;
@@ -518,7 +644,11 @@ pub fn build_clone_chord(
     el().key(format!("clone-{host_id}-{}-{}", a.path, b.path))
         .absolute(min_x, min_y)
         .size(w, h)
-        .paint_order(2 + z_lift)
+        .paint_order(if t_clamped > 0.02 {
+            6 + z_lift
+        } else {
+            2 + z_lift
+        })
         .frame_motion(frame_spring)
         .transition(Transition::opacity())
         .fill(Color::TRANSPARENT)
@@ -529,35 +659,30 @@ pub fn build_clone_chord(
                 p2: [(b.cx - min_x) / w, (b.cy - min_y) / h],
                 tint_rgb: rgb,
                 intensity,
-                animated: false,
+                animated: animate_gpu && (t_clamped > 0.02 || release_t >= 0.0),
                 mode: CurveMode::CloneChord,
+                tension: t_clamped,
+                release_t,
             }
             .build(),
         )
 }
 
-/// Compact midpoint violet badge on a clone chord when zoomed in or hovered.
+/// Compact midpoint violet badge on a clone chord at a collision-checked position `(bx, by)`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_clone_midpoint_pill(
     host_id: &str,
     a: &PlacedOrb,
     b: &PlacedOrb,
-    well: &PlacedRepoWell,
+    bx: f32,
+    by: f32,
     shared_lines: u32,
     is_stem_twin: bool,
+    promoted: bool,
     frame_spring: Spring,
     z_lift: i16,
     pal: &Palette,
 ) -> El {
-    let mid_x = (a.cx + b.cx) * 0.5;
-    let mid_y = (a.cy + b.cy) * 0.5;
-    let ctrl_x = mid_x + (well.cx - mid_x) * 0.22;
-    let ctrl_y = mid_y + (well.cy - mid_y) * 0.22;
-    // Place badge at t=0.34 along the quadratic curve to stay clear of central orb nameplates
-    let t: f32 = 0.34;
-    let inv = 1.0 - t;
-    let bx = inv * inv * a.cx + 2.0 * inv * t * ctrl_x + t * t * b.cx;
-    let by = inv * inv * a.cy + 2.0 * inv * t * ctrl_y + t * t * b.cy;
     let label = if shared_lines > 0 {
         format!("≈ {shared_lines}L")
     } else if is_stem_twin {
@@ -565,12 +690,15 @@ pub fn build_clone_midpoint_pill(
     } else {
         "≈ dup".to_string()
     };
-    let pill_w = 58.0;
+    let pill_w = 60.0;
     let pill_h = 20.0;
+    // Promoted pills sit at 48 (above chords/orbs/resting plates, strictly below active twin
+    // plates at 52 and grabbed/hovered plates at 60); resting collision-free pills sit at 9.
+    let order = if promoted { 48 } else { 9 + z_lift };
     el().key(format!("clone-pill-{host_id}-{}-{}", a.path, b.path))
         .absolute(bx - pill_w * 0.5, by - pill_h * 0.5)
         .size(pill_w, pill_h)
-        .paint_order(12 + z_lift)
+        .paint_order(order)
         .frame_motion(frame_spring)
         .transition(Transition::opacity())
         .center()
@@ -579,8 +707,18 @@ pub fn build_clone_midpoint_pill(
                 .px(5.0)
                 .py(1.5)
                 .radius(pal.radii.pill)
-                .fill(pal.tint(pal.bg, if pal.dark { 0.94 } else { 0.98 }))
-                .border(1.0, pal.tint(pal.search_violet, 0.72))
+                .fill(pal.tint(
+                    pal.bg,
+                    if pal.dark {
+                        if promoted { 0.96 } else { 0.92 }
+                    } else {
+                        0.98
+                    },
+                ))
+                .border(
+                    if promoted { 1.2 } else { 1.0 },
+                    pal.tint(pal.search_violet, if promoted { 0.92 } else { 0.68 }),
+                )
                 .child(text(label).font(TYPE_MICRO).color(pal.search_violet)),
         )
 }

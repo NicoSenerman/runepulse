@@ -22,7 +22,7 @@ Every file touched in a session materializes as a heat-mapped, mass-scaled orb i
 - **Hard safety escapes (`ESC`)** — Session-delta spikes in `@ts-ignore`, `as any`, `eslint-disable`, `oxlint-disable`, `unsafe {`, `todo!()`, `# type: ignore` outside tests.
 - **Hardcoded credential leaks (`KEY!`)** — High-precision prefix scan (`sk-proj-`, `sk-ant-`, `ghp_`, `AKIA…`, `BEGIN PRIVATE KEY`, literal DB passwords) without ever logging or transmitting the secret.
 - **Multi-agent contention (`⚡2`)** — Highlights files mutated by two or more agents simultaneously with converging energy beams.
-- **Interactive spatial stage** — Scroll to zoom smoothly around the cursor, drag empty space to pan, grab any repo core to reposition its entire cluster, click any orb for native GPU `DiffView`/`CodeView`, or press `C` to copy a telemetry-grounded steering nudge.
+- **Interactive spatial stage** — Scroll to zoom smoothly around the cursor, drag empty space to pan, grab any repo core to reposition its entire cluster, pull any file orb to reel in clone-bonded twins like a rubber band (`↺ Tidy` resets), click any orb for native GPU `DiffView`/`CodeView`, or press `C` to copy a steering nudge.
 
 ## Quick Start
 
@@ -78,7 +78,7 @@ Runepulse works purely from filesystem watching + git metadata, and gets richer 
 | Keys | Action |
 | --- | --- |
 | `Scroll` / `+` `-` / `0` | Zoom around cursor · step zoom · reset zoom & dragged repo positions |
-| Drag background / repo core | Pan canvas · drag an entire repo constellation |
+| Drag background / repo core / file orb | Pan canvas · drag a repo constellation · pull a file orb & its clone twins (`↺ Tidy` resets) |
 | `1`–`9` / `*` | Switch configured host · All hosts |
 | `Tab` / `E` / `L` / `A` | Orbit ↔ Agents · Edits only · 400L+ only · All |
 | `W` / `M` / `Space` / `B` | Away Spotlight · mark caught up · freeze feed · jump to blocked agent |

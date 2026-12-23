@@ -30,7 +30,7 @@ pub fn handle_global_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 return true;
             }
             if s.focused_repo.is_some() {
-                s.focused_repo = None;
+                s.clear_focused_repo(tx);
                 return true;
             }
             if s.spotlight_away {

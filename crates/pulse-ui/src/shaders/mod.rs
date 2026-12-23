@@ -140,6 +140,9 @@ pub struct AgentTetherUniforms {
     pub intensity: f32,
     pub animated: bool,
     pub mode: CurveMode,
+    pub tension: f32,
+    /// Shared Rune shader clock timestamp when released (`< 0.0` while actively held / resting).
+    pub release_t: f32,
 }
 
 impl AgentTetherUniforms {
@@ -149,6 +152,8 @@ impl AgentTetherUniforms {
             CurveMode::ThrashTether => 1.0,
             CurveMode::CloneChord => 2.0,
         };
+        let needs_clock = self.animated
+            && (self.mode != CurveMode::CloneChord || self.tension > 0.02 || self.release_t >= 0.0);
         ElementShader::new(agent_tether_spec())
             .uniform_f32(self.p0[0])
             .uniform_f32(self.p0[1])
@@ -160,9 +165,11 @@ impl AgentTetherUniforms {
             .uniform_f32(self.tint_rgb[1])
             .uniform_f32(self.tint_rgb[2])
             .uniform_f32(self.intensity)
-            .uniform_f32(if self.animated { 1.0 } else { 0.0 })
+            .uniform_f32(if needs_clock { 1.0 } else { 0.0 })
             .uniform_f32(mode_f)
-            .clock(self.animated && self.mode != CurveMode::CloneChord)
+            .uniform_f32(self.tension.clamp(0.0, 1.0))
+            .uniform_f32(self.release_t)
+            .clock(needs_clock)
     }
 }
 
