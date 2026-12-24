@@ -94,7 +94,12 @@ impl BaselineCache {
 }
 
 impl AppState {
-    pub async fn capture_baseline_if_needed(&self, path: &Path, is_turn_boundary: bool) {
+    pub async fn capture_baseline_if_needed(
+        &self,
+        path: &Path,
+        is_turn_boundary: bool,
+        is_new_create: bool,
+    ) {
         if is_secret_path(path) {
             return;
         }
@@ -106,15 +111,20 @@ impl AppState {
         if !needs_session && !is_turn_boundary {
             return;
         }
-        let path_owned = path.to_path_buf();
-        let content = tokio::task::spawn_blocking(move || {
-            read_safe_file(&path_owned, BASELINE_FILE_CAP_BYTES)
-                .ok()
-                .and_then(|r| r.content)
-        })
-        .await
-        .ok()
-        .flatten();
+        let content = if needs_session && is_new_create {
+            // Brand-new file: session baseline is empty (0 lines), never its post-write contents.
+            Some(String::new())
+        } else {
+            let path_owned = path.to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                read_safe_file(&path_owned, BASELINE_FILE_CAP_BYTES)
+                    .ok()
+                    .and_then(|r| r.content)
+            })
+            .await
+            .ok()
+            .flatten()
+        };
         let ts = now_ms();
 
         let mut inner = self.inner.write().await;

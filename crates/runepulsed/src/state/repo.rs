@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use pulse_protocol::{FileNode, RepoInfo, StreamEvent};
+use pulse_protocol::{FileNode, PulseAction, RepoInfo, StreamEvent};
 
 use crate::git::{GitFileStat, find_git_root};
 use crate::security::{count_safe_file_lines, is_secret_path};
@@ -119,6 +119,7 @@ impl AppState {
                 .untracked_paths
                 .insert(root_str.clone(), untracked_set);
 
+            let mut committed_clean_paths = Vec::new();
             for file in inner.files.values_mut() {
                 if file.repo_root == root_str && !stats.contains_key(&file.rel_path) {
                     let redacted = is_secret_path(Path::new(&file.path));
@@ -126,25 +127,38 @@ impl AppState {
                         .get(&file.path)
                         .copied()
                         .unwrap_or((file.deleted, file.line_count));
+                    let was_dirty =
+                        file.git_status.is_some() || file.lines_added > 0 || file.lines_removed > 0;
+                    let stale_del = !fs_deleted && file.last_action == PulseAction::Delete;
+                    let stale_new = !fs_deleted
+                        && file.last_action == PulseAction::Create
+                        && (was_dirty || file.baseline_line_count.is_some_and(|b| b > 0));
                     let lc_changed =
                         (line_count.is_some() || fs_deleted) && file.line_count != line_count;
-                    let changed = file.git_status.is_some()
-                        || file.lines_added > 0
-                        || file.lines_removed > 0
+                    let changed = was_dirty
                         || file.deleted != fs_deleted
                         || file.redacted != redacted
-                        || lc_changed;
+                        || lc_changed
+                        || stale_del
+                        || stale_new;
                     if changed {
                         file.git_status = None;
                         file.lines_added = 0;
                         file.lines_removed = 0;
                         file.deleted = fs_deleted;
                         file.redacted = redacted;
+                        if stale_del || stale_new {
+                            file.last_action = PulseAction::Edit;
+                        }
                         if line_count.is_some() || fs_deleted {
                             file.line_count = line_count;
-                            // Reconcile baseline for untouched clean files after branch/merge switches
-                            if file.touching_agents.is_empty() && !fs_deleted {
+                            // Reconcile baseline after clean commit or branch/merge switch
+                            if !fs_deleted && (was_dirty || file.touching_agents.is_empty()) {
                                 file.baseline_line_count = line_count;
+                                file.signals.gutted_pct = 0;
+                                if was_dirty {
+                                    committed_clean_paths.push(file.path.clone());
+                                }
                             }
                         }
                         if fs_deleted {
@@ -153,6 +167,9 @@ impl AppState {
                         updated_files.push(file.clone());
                     }
                 }
+            }
+            for p in committed_clean_paths {
+                inner.baselines.remove(&p);
             }
 
             // Enrich ONLY files that already have live touches — never seed stale git-dirty files
@@ -166,17 +183,29 @@ impl AppState {
                         .copied()
                         .unwrap_or((false, node.line_count));
                     let deleted = st.status.contains('D') || fs_deleted;
-                    let added = if st.status.contains('?') && st.added == 0 {
+                    let is_untracked = st.status.contains('?');
+                    let is_added = st.status.contains('A');
+                    let added = if is_untracked && st.added == 0 {
                         line_count.unwrap_or(0)
                     } else {
                         st.added
                     };
+                    let stale_del = !deleted && node.last_action == PulseAction::Delete;
+                    let stale_new = !deleted
+                        && !is_untracked
+                        && !is_added
+                        && node.last_action == PulseAction::Create;
+                    let fix_untracked_base =
+                        (is_untracked || is_added) && node.baseline_line_count != Some(0);
                     let changed = node.git_status.as_deref() != Some(st.status.as_str())
                         || node.lines_added != added
                         || node.lines_removed != st.removed
                         || node.deleted != deleted
                         || node.redacted != redacted
-                        || node.line_count != line_count;
+                        || node.line_count != line_count
+                        || stale_del
+                        || stale_new
+                        || fix_untracked_base;
                     if changed {
                         node.git_status = Some(st.status.clone());
                         node.lines_added = added;
@@ -184,8 +213,21 @@ impl AppState {
                         node.deleted = deleted;
                         node.redacted = redacted;
                         node.line_count = line_count;
+                        if stale_del || stale_new {
+                            node.last_action = PulseAction::Edit;
+                        }
+                        if fix_untracked_base {
+                            node.baseline_line_count = Some(0);
+                        }
                         updated_files.push(node.clone());
                     }
+                }
+            }
+
+            // Re-evaluate sibling GUT alarms now that untracked/new baselines are reconciled
+            for healed in super::files::recompute_repo_gut_signals(&mut inner, &root_str) {
+                if !updated_files.iter().any(|u| u.path == healed.path) {
+                    updated_files.push(healed);
                 }
             }
 

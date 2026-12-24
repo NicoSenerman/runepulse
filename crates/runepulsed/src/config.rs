@@ -26,6 +26,8 @@ pub struct DaemonConfig {
     pub max_file_bytes: u64,
     #[serde(default = "default_file_ttl_secs")]
     pub file_ttl_secs: u64,
+    #[serde(default)]
+    pub event_log_path: Option<PathBuf>,
 }
 
 fn default_port() -> u16 {
@@ -152,6 +154,7 @@ impl Default for DaemonConfig {
             max_watched_repos: default_max_watched_repos(),
             max_file_bytes: default_max_file_bytes(),
             file_ttl_secs: default_file_ttl_secs(),
+            event_log_path: None,
         }
     }
 }
@@ -166,6 +169,7 @@ pub struct CliOverrides {
     pub allow_unauthenticated: bool,
     pub extra_roots: Vec<PathBuf>,
     pub watch_repos: Vec<PathBuf>,
+    pub event_log_path: Option<PathBuf>,
 }
 
 impl DaemonConfig {
@@ -203,8 +207,16 @@ impl DaemonConfig {
         {
             cfg.port = p;
         }
+        if let Ok(log_str) = std::env::var("RUNEPULSE_EVENT_LOG")
+            && !log_str.trim().is_empty()
+        {
+            cfg.event_log_path = Some(PathBuf::from(log_str.trim()));
+        }
         if let Some(ref host) = cli.host_name {
             cfg.host_name = host.clone();
+        }
+        if let Some(ref log_p) = cli.event_log_path {
+            cfg.event_log_path = Some(log_p.clone());
         }
         if let Some(port) = cli.port {
             cfg.port = port;
@@ -252,6 +264,8 @@ impl DaemonConfig {
             .collect();
         cfg.watch_repos.sort();
         cfg.watch_repos.dedup();
+
+        cfg.event_log_path = cfg.event_log_path.map(|p| expand_tilde(&p));
 
         cfg
     }

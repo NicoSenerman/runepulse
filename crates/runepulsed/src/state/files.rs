@@ -10,7 +10,9 @@ use crate::noise::{
 use crate::security::{count_safe_file_lines, count_str_lines, is_secret_path, read_safe_file};
 
 use super::clones::{FileFingerprint, build_fingerprint};
-use super::signals::{analyze_content, build_file_signals, record_oscillation};
+use super::signals::{
+    analyze_content, build_file_signals, compute_uncompensated_gut_pct, record_oscillation,
+};
 use super::{AppState, InnerState, MAX_TIMELINE, now_ms};
 
 const MAX_TOUCHES_PER_FILE: usize = 32;
@@ -40,7 +42,7 @@ impl AppState {
     pub async fn record_file_pulse(&self, input: FilePulseInput<'_>) {
         let FilePulseInput {
             raw_path,
-            action,
+            mut action,
             agent_id,
             agent_label,
             subagent_id,
@@ -79,11 +81,27 @@ impl AppState {
             }
         }
 
+        // Normalize atomic-rename `Create` on already-tracked files (non-zero baseline -> Edit)
+        let (is_existing_tracked, has_existing_baseline) = {
+            let inner = self.inner.read().await;
+            let tracked = inner
+                .files
+                .get(&path_str)
+                .is_some_and(|n| n.baseline_line_count.is_some_and(|b| b > 0));
+            let has_bl = inner.baselines.contains(&path_str);
+            (tracked, has_bl)
+        };
+        if action == PulseAction::Create && is_existing_tracked {
+            action = PulseAction::Edit;
+        }
+
         if action.is_mutation()
             && action != PulseAction::Delete
             && !is_baseline_skipped_path(&valid)
         {
-            self.capture_baseline_if_needed(&valid, from_hook).await;
+            let is_new_create = action == PulseAction::Create && !has_existing_baseline;
+            self.capture_baseline_if_needed(&valid, from_hook, is_new_create)
+                .await;
         }
 
         let repo_root = self
@@ -115,7 +133,7 @@ impl AppState {
         let rel_probe = rel_path.clone();
         let want_fp = action.is_mutation()
             && !redacted
-            && action != PulseAction::Delete
+            && (action != PulseAction::Delete || !from_hook)
             && is_clone_eligible_path(&valid);
         let session_baseline_str = if want_fp {
             self.inner
@@ -130,7 +148,7 @@ impl AppState {
         let (fs_deleted, line_count, fingerprint, content_probe) =
             tokio::task::spawn_blocking(move || {
                 let missing = !valid_probe.exists();
-                if missing || redacted || action == PulseAction::Delete {
+                if missing || redacted || (from_hook && action == PulseAction::Delete) {
                     return (missing, None, None, None);
                 }
                 if want_fp
@@ -149,6 +167,12 @@ impl AppState {
             .await
             .unwrap_or((false, None, None, None));
 
+        // If a Layer-3 FS Delete arrived after an atomic rename/recreate and the file is live on disk,
+        // normalize to Edit instead of sticking a false DEL badge on a living file.
+        if !from_hook && action == PulseAction::Delete && !fs_deleted {
+            action = PulseAction::Edit;
+        }
+
         // Drop ephemeral Layer-3 Create/Edit files that vanished before probe completed
         if !from_hook && fs_deleted && action != PulseAction::Delete {
             let tracked = self.inner.read().await.files.contains_key(&path_str);
@@ -162,7 +186,7 @@ impl AppState {
             || (fs_deleted && !(from_hook && action == PulseAction::Create));
         let seq = self.next_seq();
 
-        let (file_node, event, bulk_event, suppress_individual, agent_changed) = {
+        let (file_node, event, bulk_event, suppress_individual, agent_changed, healed_peers) = {
             let mut inner = self.inner.write().await;
             if from_hook {
                 inner.last_hook_ms.insert(path_str.clone(), ts);
@@ -245,6 +269,9 @@ impl AppState {
                 // Keep already-tracked nodes accurate during bulk bursts instead of freezing stale counts
                 if let Some(node) = inner.files.get_mut(&path_str) {
                     node.deleted = deleted;
+                    if !deleted && node.last_action == PulseAction::Delete {
+                        node.last_action = PulseAction::Edit;
+                    }
                     node.redacted = redacted;
                     if line_count.is_some() || deleted {
                         node.line_count = line_count;
@@ -253,7 +280,13 @@ impl AppState {
                         node.clones.clear();
                     }
                 }
-                (None, None, bulk, true, updated_agent)
+                let healed = recompute_repo_gut_signals(&mut inner, &repo_root);
+                let repo_for_healed = if healed.is_empty() {
+                    None
+                } else {
+                    inner.repos.get(&repo_root).cloned().map(|r| (r, healed))
+                };
+                (None, None, bulk, true, updated_agent, repo_for_healed)
             } else {
                 if let (Some(aid), Some(ls)) = (agent_id.clone(), line_start) {
                     let entry = inner.touches.entry(path_str.clone()).or_default();
@@ -469,7 +502,26 @@ impl AppState {
                 }
                 inner.timeline.push_back(ev.clone());
 
-                (Some(node), Some(ev), bulk, false, updated_agent)
+                // Re-evaluate sibling GUT alarms in this repo whenever lines were added
+                let healed_peers = if action.is_mutation() && !deleted {
+                    let healed = recompute_repo_gut_signals(&mut inner, &repo_root);
+                    if healed.is_empty() {
+                        None
+                    } else {
+                        inner.repos.get(&repo_root).cloned().map(|r| (r, healed))
+                    }
+                } else {
+                    None
+                };
+
+                (
+                    Some(node),
+                    Some(ev),
+                    bulk,
+                    false,
+                    updated_agent,
+                    healed_peers,
+                )
             }
         };
 
@@ -486,6 +538,15 @@ impl AppState {
             self.emit(b);
         } else if !suppress_individual && let (Some(file), Some(event)) = (file_node, event) {
             self.emit(StreamEvent::FilePulse { seq, file, event });
+        }
+
+        if let Some((repo, files)) = healed_peers {
+            let g_seq = self.next_seq();
+            self.emit(StreamEvent::GitStats {
+                seq: g_seq,
+                repo,
+                files,
+            });
         }
     }
 
@@ -575,12 +636,16 @@ impl AppState {
         let maybe_updated = {
             let mut inner = self.inner.write().await;
             if let Some(node) = inner.files.get_mut(path_str) {
+                let action_stale = !deleted && node.last_action == PulseAction::Delete;
                 let lc_changed = (line_count.is_some() || deleted) && node.line_count != line_count;
-                if lc_changed || node.deleted != deleted {
+                if lc_changed || node.deleted != deleted || action_stale {
                     if line_count.is_some() || deleted {
                         node.line_count = line_count;
                     }
                     node.deleted = deleted;
+                    if action_stale {
+                        node.last_action = PulseAction::Edit;
+                    }
                     let node_clone = node.clone();
                     let repo = inner.repos.get(&node_clone.repo_root).cloned();
                     repo.map(|r| (node_clone, r))
@@ -798,4 +863,286 @@ fn apply_clone_fingerprint(
         }
     }
     Some(links)
+}
+
+/// Recomputes `gutted_pct` for any file in `repo_root` that currently carries a GUT alarm
+/// whenever sibling files in the same repo gain lines or have their baselines reconciled.
+/// Returns the updated `FileNode`s whose `gutted_pct` actually changed.
+pub(in crate::state) fn recompute_repo_gut_signals(
+    inner: &mut InnerState,
+    repo_root: &str,
+) -> Vec<FileNode> {
+    let candidates: Vec<(String, Option<u32>, Option<u32>, u8)> = inner
+        .files
+        .values()
+        .filter(|f| f.repo_root == repo_root && !f.deleted && f.signals.gutted_pct > 0)
+        .map(|f| {
+            (
+                f.path.clone(),
+                f.baseline_line_count,
+                f.line_count,
+                f.signals.gutted_pct,
+            )
+        })
+        .collect();
+
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    let mut updated = Vec::new();
+    for (path_str, base_lc, cur_lc, old_gut) in candidates {
+        let other_added: i64 = inner
+            .files
+            .values()
+            .filter(|f| f.repo_root == repo_root && f.path != path_str && !f.deleted)
+            .map(|f| {
+                let base = f.baseline_line_count.unwrap_or(0);
+                let cur = f.line_count.unwrap_or(base);
+                (i64::from(cur) - i64::from(base)).max(0)
+            })
+            .sum();
+        let new_gut = compute_uncompensated_gut_pct(base_lc, cur_lc, other_added);
+        if new_gut != old_gut
+            && let Some(node) = inner.files.get_mut(&path_str)
+        {
+            node.signals.gutted_pct = new_gut;
+            updated.push(node.clone());
+        }
+    }
+    updated
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DaemonConfig;
+    use crate::git::GitFileStat;
+    use std::collections::HashMap;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    fn test_state(root: &Path) -> Arc<AppState> {
+        let cfg = DaemonConfig {
+            allowed_roots: vec![root.to_path_buf()],
+            ..DaemonConfig::default()
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (gtx, _grx) = tokio::sync::mpsc::unbounded_channel();
+        AppState::new(cfg, tx, gtx)
+    }
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_tempdir(tag: &str) -> TempDirGuard {
+        let p = std::env::temp_dir().join(format!(
+            "runepulse-test-{tag}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::create_dir_all(&p).unwrap();
+        TempDirGuard(p)
+    }
+
+    fn make_lines(n: usize, prefix: &str) -> String {
+        (0..n)
+            .map(|i| format!("export const {prefix}_{i} = {i};\n"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn vertical_module_split_clears_gut_alarm_and_avoids_fake_del_or_new() {
+        let dir = make_tempdir("gut-split");
+        let repo = dir.0.join("app");
+        let parts = repo.join("parts");
+        fs::create_dir_all(&parts).unwrap();
+        fs::create_dir(repo.join(".git")).unwrap();
+
+        let main_file = repo.join("ClientList.tsx");
+        fs::write(&main_file, make_lines(1000, "old")).unwrap();
+
+        let state = test_state(&dir.0);
+
+        // 1. Seed existing 1000L file baseline via initial Edit
+        state
+            .record_file_pulse(FilePulseInput {
+                raw_path: main_file.to_str().unwrap(),
+                action: PulseAction::Edit,
+                agent_id: None,
+                agent_label: None,
+                subagent_id: None,
+                line_start: None,
+                line_end: None,
+                summary: "edit".into(),
+                from_hook: false,
+            })
+            .await;
+
+        // 2. Atomic rename shrinks ClientList.tsx 1000L -> 350L (emits Create from FS watcher!)
+        fs::write(&main_file, make_lines(350, "slim")).unwrap();
+        state
+            .record_file_pulse(FilePulseInput {
+                raw_path: main_file.to_str().unwrap(),
+                action: PulseAction::Create,
+                agent_id: None,
+                agent_label: None,
+                subagent_id: None,
+                line_start: None,
+                line_end: None,
+                summary: "create".into(),
+                from_hook: false,
+            })
+            .await;
+
+        let snap1 = state.snapshot().await;
+        let main_node1 = snap1
+            .files
+            .iter()
+            .find(|f| f.filename == "ClientList.tsx")
+            .unwrap();
+        assert_eq!(
+            main_node1.last_action,
+            PulseAction::Edit,
+            "atomic Create on tracked 1000L file must normalize to Edit, not NEW"
+        );
+        assert_eq!(
+            main_node1.signals.gutted_pct, 65,
+            "temporarily uncompensated before sibling modules appear"
+        );
+
+        // 3. Agent writes 2 extracted sibling modules (+700L total) via Layer-3 FS Create
+        let part_a = parts.join("ClientListItems.tsx");
+        let part_b = parts.join("ClientListFilters.tsx");
+        fs::write(&part_a, make_lines(400, "items")).unwrap();
+        fs::write(&part_b, make_lines(300, "filters")).unwrap();
+
+        for p in [&part_a, &part_b] {
+            state
+                .record_file_pulse(FilePulseInput {
+                    raw_path: p.to_str().unwrap(),
+                    action: PulseAction::Create,
+                    agent_id: None,
+                    agent_label: None,
+                    subagent_id: None,
+                    line_start: None,
+                    line_end: None,
+                    summary: "create".into(),
+                    from_hook: false,
+                })
+                .await;
+        }
+
+        let snap2 = state.snapshot().await;
+        let part_a_node = snap2
+            .files
+            .iter()
+            .find(|f| f.filename == "ClientListItems.tsx")
+            .unwrap();
+        assert_eq!(
+            part_a_node.baseline_line_count,
+            Some(0),
+            "brand-new created module must have baseline 0, not post-write 400"
+        );
+        let main_node2 = snap2
+            .files
+            .iter()
+            .find(|f| f.filename == "ClientList.tsx")
+            .unwrap();
+        assert_eq!(
+            main_node2.signals.gutted_pct, 0,
+            "creating +700L sibling modules must automatically clear GUT alarm on ClientList.tsx"
+        );
+
+        // 4. Spurious FS Delete on live part_a (atomic rename) must normalize to Edit, not DEL
+        state
+            .record_file_pulse(FilePulseInput {
+                raw_path: part_a.to_str().unwrap(),
+                action: PulseAction::Delete,
+                agent_id: None,
+                agent_label: None,
+                subagent_id: None,
+                line_start: None,
+                line_end: None,
+                summary: "delete".into(),
+                from_hook: false,
+            })
+            .await;
+
+        let snap3 = state.snapshot().await;
+        let part_a_after = snap3
+            .files
+            .iter()
+            .find(|f| f.filename == "ClientListItems.tsx")
+            .unwrap();
+        assert!(!part_a_after.deleted);
+        // Newly created file preserves Create (NEW) and never flashes DEL while alive on disk
+        assert_eq!(part_a_after.last_action, PulseAction::Create);
+        assert_eq!(part_a_after.line_count, Some(400));
+
+        // Spurious FS Delete on an existing tracked file (ClientList.tsx) normalizes to Edit
+        state
+            .record_file_pulse(FilePulseInput {
+                raw_path: main_file.to_str().unwrap(),
+                action: PulseAction::Delete,
+                agent_id: None,
+                agent_label: None,
+                subagent_id: None,
+                line_start: None,
+                line_end: None,
+                summary: "delete".into(),
+                from_hook: false,
+            })
+            .await;
+        let snap3b = state.snapshot().await;
+        let main_after_del = snap3b
+            .files
+            .iter()
+            .find(|f| f.filename == "ClientList.tsx")
+            .unwrap();
+        assert!(!main_after_del.deleted);
+        assert_eq!(main_after_del.last_action, PulseAction::Edit);
+
+        // 5. Git stats marking untracked file that was first seen as Edit reconciles baseline to 0
+        let part_c = parts.join("ClientListModals.tsx");
+        fs::write(&part_c, make_lines(180, "modals")).unwrap();
+        state
+            .record_file_pulse(FilePulseInput {
+                raw_path: part_c.to_str().unwrap(),
+                action: PulseAction::Edit,
+                agent_id: None,
+                agent_label: None,
+                subagent_id: None,
+                line_start: None,
+                line_end: None,
+                summary: "edit".into(),
+                from_hook: false,
+            })
+            .await;
+        let mut stats = HashMap::new();
+        stats.insert(
+            "parts/ClientListModals.tsx".to_string(),
+            GitFileStat {
+                status: "??".into(),
+                added: 180,
+                removed: 0,
+            },
+        );
+        let canon_repo = fs::canonicalize(&repo).unwrap();
+        state
+            .apply_git_stats(&canon_repo, Some("main".into()), stats)
+            .await;
+        let snap4 = state.snapshot().await;
+        let part_c_node = snap4
+            .files
+            .iter()
+            .find(|f| f.filename == "ClientListModals.tsx")
+            .unwrap();
+        assert_eq!(part_c_node.baseline_line_count, Some(0));
+    }
 }

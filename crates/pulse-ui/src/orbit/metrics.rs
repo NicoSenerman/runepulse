@@ -33,10 +33,15 @@ pub fn file_ttl_ms(file: &FileNode) -> u64 {
 
 /// Effective semantic action for display: mutated files retain their mutation hue even if subsequently read.
 pub fn effective_display_action(file: &FileNode) -> PulseAction {
-    if file.deleted || file.last_action == PulseAction::Delete {
+    if file.deleted {
         return PulseAction::Delete;
     }
-    if file.last_action == PulseAction::Create || file.git_status.as_deref() == Some("??") {
+    if file.last_action == PulseAction::Delete {
+        return PulseAction::Edit;
+    }
+    if (file.last_action == PulseAction::Create && file.baseline_line_count.is_none_or(|b| b == 0))
+        || file.git_status.as_deref() == Some("??")
+    {
         return PulseAction::Create;
     }
     if is_mutation_file(file) {
@@ -100,10 +105,37 @@ pub fn bloat_tier(line_count: Option<u32>) -> f32 {
     }
 }
 
-/// Architectural bloat tier for UI alarms: only mutated, non-generated/non-lockfile source files
-/// fire 400L+/800L+ monolith rings and crest counters.
+/// True for unit/integration/characterization test files so healthy test suites do not
+/// trigger production monolith (400L+/800L+) bloat alarms. Test sabotage (`SKIP` / dropped
+/// assertions), stubs, secrets, and clones remain active on test files.
+pub fn is_test_source_path(rel_path: &str, filename: &str) -> bool {
+    let f = filename.to_ascii_lowercase();
+    if f.contains(".test.")
+        || f.contains(".spec.")
+        || f.starts_with("test_")
+        || f.ends_with("_test.rs")
+        || f.ends_with("_test.go")
+        || f.ends_with("_test.py")
+        || f.ends_with("_spec.rb")
+    {
+        return true;
+    }
+    let p = rel_path.to_ascii_lowercase();
+    p.starts_with("tests/")
+        || p.starts_with("test/")
+        || p.starts_with("__tests__/")
+        || p.contains("/tests/")
+        || p.contains("/test/")
+        || p.contains("/__tests__/")
+}
+
+/// Architectural bloat tier for UI alarms: only mutated, non-generated/non-lockfile, non-test
+/// source files fire 400L+/800L+ monolith rings and crest counters.
 pub fn effective_bloat_tier(file: &FileNode) -> f32 {
-    if !is_mutation_file(file) || is_generated_or_lockfile(&file.filename) {
+    if !is_mutation_file(file)
+        || is_generated_or_lockfile(&file.filename)
+        || is_test_source_path(&file.rel_path, &file.filename)
+    {
         return 0.0;
     }
     bloat_tier(file.line_count)

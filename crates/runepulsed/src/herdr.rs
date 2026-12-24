@@ -40,7 +40,7 @@ struct LiveTerminal {
     agent_name: String,
 }
 
-fn parse_ls_terminals(val: &Value) -> Vec<LiveTerminal> {
+fn parse_ls_terminals(val: &Value, local_host: &str) -> Vec<LiveTerminal> {
     let Some(terms) = val.get("terminals").and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -49,6 +49,13 @@ fn parse_ls_terminals(val: &Value) -> Vec<LiveTerminal> {
         .filter_map(|t| {
             let addr = t.get("address").and_then(Value::as_str)?;
             if t.get("state").and_then(Value::as_str).unwrap_or("") != "live" {
+                return None;
+            }
+            // Skip federated remote terminals belonging to another host (e.g. `devbox/t10`
+            // queried via a local herdr-core) so each host daemon only reports its own agents.
+            if let Some((prefix, _)) = addr.split_once('/')
+                && !prefix.eq_ignore_ascii_case(local_host)
+            {
                 return None;
             }
             Some(LiveTerminal {
@@ -167,7 +174,7 @@ async fn poll_herdr_core_once(
         return Ok(false);
     }
     let val: Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
-    let terms = parse_ls_terminals(&val);
+    let terms = parse_ls_terminals(&val, &state.config.host_name);
 
     let mut seen_ids = HashSet::new();
     let ts = now_ms();
@@ -386,11 +393,12 @@ mod tests {
         let ls: Value = serde_json::from_str(
             r#"{"terminals":[
                 {"address":"t1","state":"live","status":"working","where":"main / 1","agent":"pi"},
+                {"address":"devbox/t9","state":"live","status":"working","where":"api / 1","agent":"pi"},
                 {"address":"t2","state":"dead","status":"idle"}
             ]}"#,
         )
         .unwrap();
-        let terms = parse_ls_terminals(&ls);
+        let terms = parse_ls_terminals(&ls, "laptop");
         assert_eq!(terms.len(), 1);
         assert_eq!(terms[0].addr, "t1");
         assert_eq!(terms[0].status, AgentStatus::Working);

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use runepulsed::config::{CliOverrides, DaemonConfig};
 use runepulsed::state::AppState;
-use runepulsed::{herdr, hook_sock, http, pitui_tap, watcher};
+use runepulsed::{event_log, herdr, hook_sock, http, pitui_tap, watcher};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
@@ -25,6 +25,7 @@ fn parse_cli() -> CliOverrides {
                        --bind-tailscale           Also bind detected Tailscale IPv4 (requires bearer_token)\n\
                        --host <NAME>              Override reported host name\n\
                        --config <PATH>            Path to daemon.toml\n\
+                       --event-log <PATH>         Opt-in JSONL flight recorder for all live events\n\
                        --allow-unauthenticated    Permit non-loopback binds without bearer_token\n\
                        -h, --help                 Show this help"
                 );
@@ -65,6 +66,11 @@ fn parse_cli() -> CliOverrides {
                     cli.config_path = Some(PathBuf::from(p));
                 }
             }
+            "--event-log" => {
+                if let Some(p) = args.next() {
+                    cli.event_log_path = Some(PathBuf::from(p));
+                }
+            }
             "--allow-unauthenticated" => cli.allow_unauthenticated = true,
             other => {
                 eprintln!("unknown option: {other} (run `runepulsed --help`)");
@@ -93,18 +99,24 @@ async fn main() {
     }
     let bind_addrs = cfg.bind_addrs();
     let startup_watch = cfg.watch_repos.clone();
+    let event_log_path = cfg.event_log_path.clone();
     tracing::info!(
         host = %cfg.host_name,
         roots = ?cfg.allowed_roots,
         watch_repos = ?startup_watch,
         addrs = ?bind_addrs,
         auth = cfg.bearer_token.is_some(),
+        event_log = ?event_log_path,
         "starting runepulsed"
     );
 
     let (repo_watch_tx, repo_watch_rx) = mpsc::unbounded_channel();
     let (git_refresh_tx, git_refresh_rx) = mpsc::unbounded_channel();
     let state = AppState::new(cfg, repo_watch_tx, git_refresh_tx);
+
+    if let Some(log_path) = event_log_path {
+        event_log::spawn_event_logger(Arc::clone(&state), log_path);
+    }
 
     let hook_sock_path = hook_sock::spawn_hook_socket(Arc::clone(&state));
     watcher::spawn_watcher_and_git_worker(Arc::clone(&state), repo_watch_rx, git_refresh_rx);

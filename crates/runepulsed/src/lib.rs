@@ -1,4 +1,5 @@
 pub mod config;
+pub mod event_log;
 pub mod git;
 pub mod herdr;
 pub mod hook_sock;

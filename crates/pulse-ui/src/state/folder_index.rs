@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use pulse_protocol::{CloneLink, FileNode, FileSignals, PulseAction, TreeEntry};
 
-use crate::orbit::metrics::{effective_display_action, is_generated_or_lockfile, is_mutation_file};
+use crate::orbit::metrics::{
+    effective_display_action, is_generated_or_lockfile, is_mutation_file, is_test_source_path,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ExplorerLens {
@@ -133,6 +135,7 @@ impl ExplorerFileMeta {
             && !self.redacted
             && !self.is_doc
             && !is_generated_or_lockfile(&self.name)
+            && !is_test_source_path(&self.rel_path, &self.name)
             && self.line_count.is_some_and(|l| l >= 400)
     }
 

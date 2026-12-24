@@ -21,3 +21,6 @@ watch_repos = [
 max_watched_repos = 16
 max_file_bytes = 2097152
 file_ttl_secs = 1800
+
+# Optional JSONL flight recorder for all live events (off by default; auto-rotates at 50 MB).
+# event_log_path = "~/.local/state/runepulse/events.jsonl"
