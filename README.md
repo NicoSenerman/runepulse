@@ -2,7 +2,9 @@
 
 **Everyone builds dashboards to watch agents. Runepulse puts your codebase at the center.**
 
-https://github.com/user-attachments/assets/0279294a-f53e-4778-81a2-17d76ac6b3f5
+https://github.com/user-attachments/assets/82af9038-06c4-4ed0-9c3f-2fccd4b1ae09
+
+
 
 Terminal grids, chat streams, and token dashboards watch the *workers* — once you run 3–6 agents in parallel, scrolling green logs won't tell you when your architecture is rotting. Git worktrees isolate write races, not 800-line monoliths, copy-pasted duplicates, skipped tests, or an agent burning tokens in an `A→B→A` revert loop.
 
