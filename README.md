@@ -101,4 +101,6 @@ See [`SECURITY.md`](SECURITY.md) for the `PathJail`, secret redaction denylist, 
 
 ## License
 
-Licensed under the **MIT + NO CLAUDE License (`MITNC-1.0`)** — see [`LICENSE`](LICENSE) for full terms.
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
+
+Licensed under the **MIT + No Capture License (`MITNC-1.1`)** — see [`LICENSE`](LICENSE) for full terms.
