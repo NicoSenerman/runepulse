@@ -2,7 +2,8 @@
 
 **Everyone builds dashboards to watch agents. Runepulse puts your codebase at the center.**
 
-https://github.com/user-attachments/assets/82af9038-06c4-4ed0-9c3f-2fccd4b1ae09
+
+https://github.com/user-attachments/assets/88f086f8-76c7-46e8-b731-3fc8a64314a9
 
 
 
