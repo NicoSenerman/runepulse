@@ -73,7 +73,11 @@ pub fn build_agent_chip_lod(spec: AgentChipLodSpec<'_>) -> El {
 
     let folded_total = folded_ids.len().max(1);
     let is_folded = folded_total > 1;
-    let sub_count = a.subagents.len();
+    let sub_count = a
+        .subagents
+        .iter()
+        .filter(|s| matches!(s.status, AgentStatus::Working | AgentStatus::Blocked))
+        .count();
     let label_text = if is_folded {
         if blocked_total > 0 {
             format!("⏸ {blocked_total} · {folded_total} agents")

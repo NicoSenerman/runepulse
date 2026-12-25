@@ -242,6 +242,14 @@ fn decorate_file_tree_item(mut item: TreeItem, meta: &ExplorerFileMeta, pal: &Pa
                 ));
                 tinted = true;
             }
+            RefactoredKind::Retired { removed_lines } => {
+                item = item.label_color(pal.create_green).trailing(mini_chip(
+                    format!("RET −{removed_lines}L"),
+                    pal.create_green,
+                    pal,
+                ));
+                tinted = true;
+            }
         }
     } else if meta.is_doc && meta.is_changed {
         item = item.trailing(mini_chip("DOC".into(), pal.read_cyan, pal));

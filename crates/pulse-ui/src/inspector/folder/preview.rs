@@ -399,6 +399,9 @@ fn build_preview_arch_banner(host_id: &str, m: &ExplorerFileMeta, pal: &Palette)
             RefactoredKind::Extracted { lines } => {
                 format!("✓ Newly extracted focused module ({lines}L)")
             }
+            RefactoredKind::Retired { removed_lines } => {
+                format!("✓ Dead code retired (−{removed_lines}L)")
+            }
         };
         chips.push(banner_chip(lbl, pal.create_green, pal));
     }

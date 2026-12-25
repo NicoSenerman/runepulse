@@ -1,4 +1,6 @@
-use pulse_protocol::{AgentStatus, DiffBase, SnapshotResponse, StreamEvent};
+use pulse_protocol::{
+    AgentStatus, DiffBase, FileNode, PulseAction, SnapshotResponse, StreamEvent, TimelineEvent,
+};
 
 use crate::hosts::WorkerCmd;
 use crate::orbit::metrics::{crossed_threshold, file_ttl_ms, is_contested};
@@ -7,6 +9,45 @@ use crate::state::milestones::{ArchMilestone, MilestoneKind};
 use super::super::{AppState, HostConnStatus, InspectorState, now_ms};
 
 const MAX_MILESTONES: usize = 64;
+const BULK_NOTICE_TTL_MS: u64 = 20_000;
+
+fn milestone_still_active(file: &FileNode, kind: MilestoneKind) -> bool {
+    match kind {
+        MilestoneKind::CodeGutted => file.signals.gutted_pct > 0 || file.signals.stub_count > 0,
+        MilestoneKind::CloneDetected => !file.clones.is_empty(),
+        MilestoneKind::SafetyEscape => file.signals.escape_delta > 0,
+        MilestoneKind::TestSabotage => {
+            file.signals.test_skips_added > 0 || file.signals.test_assertions_dropped > 0
+        }
+        MilestoneKind::SecretLeak => file.signals.secret_leak_line.is_some(),
+        MilestoneKind::ThresholdCrossed(thr) => crossed_threshold(file) == Some(thr),
+        MilestoneKind::ThrashLoop => file.thrash_score >= 50 || file.signals.oscillating,
+        MilestoneKind::Contention => is_contested(file),
+        MilestoneKind::AgentBlocked => true,
+    }
+}
+
+fn scrub_reverse_clones_for(files: &mut [FileNode], updated_path: &str, deleted: bool) {
+    let keep_peers: std::collections::HashSet<String> = if deleted {
+        std::collections::HashSet::new()
+    } else {
+        files
+            .iter()
+            .find(|f| f.path == updated_path)
+            .map(|f| f.clones.iter().map(|c| c.peer_path.clone()).collect())
+            .unwrap_or_default()
+    };
+    // Daemon truncates each node's `clones` to top 2 while matching >2 peers symmetrically;
+    // when at the 2-peer cap, rely on daemon's untruncated reverse-link purge updates.
+    if !deleted && keep_peers.len() >= 2 {
+        return;
+    }
+    for other in files.iter_mut() {
+        if other.path != updated_path && !keep_peers.contains(&other.path) {
+            other.clones.retain(|c| c.peer_path != updated_path);
+        }
+    }
+}
 
 impl AppState {
     pub fn record_heartbeat(&mut self, host_id: &str, server_time_ms: u64) {
@@ -29,8 +70,9 @@ impl AppState {
                 }
                 continue;
             }
-            self.apply_stream_event(&host_id, ev);
-            changed = true;
+            if self.apply_stream_event(&host_id, ev) {
+                changed = true;
+            }
         }
         changed
     }
@@ -73,6 +115,15 @@ impl AppState {
                 .retain(|f| now.saturating_sub(f.last_touched_ms) <= file_ttl_ms(f));
             if h.files.len() != before {
                 pruned_any = true;
+            }
+            let bulk_before = h.bulk_notices.len();
+            h.bulk_notices
+                .retain(|_, (_, ts)| now.saturating_sub(*ts) < BULK_NOTICE_TTL_MS);
+            if h.bulk_notices.len() != bulk_before {
+                pruned_any = true;
+            }
+            if !h.bulk_notices.is_empty() {
+                any_fresh = true;
             }
             for f in &h.files {
                 any_live = true;
@@ -143,29 +194,30 @@ impl AppState {
         h.last_event_ms = snap.server_time_ms;
     }
 
-    pub fn apply_stream_event(&mut self, host_id: &str, ev: StreamEvent) {
+    pub fn apply_stream_event(&mut self, host_id: &str, ev: StreamEvent) -> bool {
         if self.frozen {
-            return;
+            return false;
         }
         let Some(idx) = self.host_index(host_id) else {
-            return;
+            return false;
         };
         let mut notify_open_file: Option<(String, DiffBase)> = None;
         let mut new_milestones: Vec<ArchMilestone> = Vec::new();
+        let mut reconciled_files: Vec<FileNode> = Vec::new();
+        let mut ui_changed = true;
         {
             let h = &mut self.hosts[idx];
             h.status = HostConnStatus::Connected;
             match ev {
                 StreamEvent::Heartbeat { server_time_ms, .. } => {
                     h.last_event_ms = server_time_ms;
+                    ui_changed = false;
                 }
-                StreamEvent::AgentUpdate { agent, .. } => {
+                StreamEvent::AgentUpdate { mut agent, .. } => {
                     h.last_event_ms = agent.updated_at_ms;
-                    let was_blocked = h
-                        .agents
-                        .iter()
-                        .find(|a| a.id == agent.id)
-                        .is_some_and(|a| a.status == AgentStatus::Blocked);
+                    let existing_pos = h.agents.iter().position(|a| a.id == agent.id);
+                    let was_blocked = existing_pos
+                        .is_some_and(|pos| h.agents[pos].status == AgentStatus::Blocked);
                     if agent.status == AgentStatus::Blocked && !was_blocked {
                         new_milestones.push(ArchMilestone {
                             host_id: host_id.to_string(),
@@ -174,8 +226,44 @@ impl AppState {
                             ts_ms: agent.updated_at_ms,
                         });
                     }
-                    if let Some(pos) = h.agents.iter().position(|a| a.id == agent.id) {
+                    // Preserve cached `output_tail` when daemon omits unchanged tail (`None`);
+                    // clear cached tail when daemon sends the explicit empty sentinel `Some("")`.
+                    if agent.output_tail.as_deref() == Some("") {
+                        agent.output_tail = None;
+                    } else if agent.output_tail.is_none()
+                        && let Some(pos) = existing_pos
+                    {
+                        agent.output_tail = h.agents[pos].output_tail.clone();
+                    }
+                    if let Some(pos) = existing_pos {
+                        let prev = &h.agents[pos];
+                        let unchanged =
+                            prev.status == agent.status
+                                && prev.label == agent.label
+                                && prev.harness == agent.harness
+                                && prev.repo_root == agent.repo_root
+                                && prev.blocked_reason == agent.blocked_reason
+                                && prev.active_tool == agent.active_tool
+                                && prev.active_path == agent.active_path
+                                && prev.last_exit_code == agent.last_exit_code
+                                && prev.output_tail == agent.output_tail
+                                && prev.bash_error_streak == agent.bash_error_streak
+                                && prev.mutated_folders == agent.mutated_folders
+                                && prev.drifted_repo == agent.drifted_repo
+                                && prev.subagents.len() == agent.subagents.len()
+                                && prev.subagents.iter().zip(agent.subagents.iter()).all(
+                                    |(a, b)| {
+                                        a.id == b.id
+                                            && a.role == b.role
+                                            && a.status == b.status
+                                            && a.active_tool == b.active_tool
+                                            && a.active_path == b.active_path
+                                    },
+                                );
                         h.agents[pos] = agent;
+                        if unchanged {
+                            ui_changed = false;
+                        }
                     } else {
                         h.agents.push(agent);
                     }
@@ -186,6 +274,7 @@ impl AppState {
                 StreamEvent::FilePulse { file, event, .. } => {
                     h.last_event_ms = file.last_touched_ms;
                     let pulse_path = file.path.clone();
+                    let file_deleted = file.deleted;
                     let prev = h.files.iter().find(|f| f.path == file.path);
                     if let Some(thr) = crossed_threshold(&file)
                         && prev.and_then(crossed_threshold) != Some(thr)
@@ -268,11 +357,13 @@ impl AppState {
                             ts_ms: file.last_touched_ms,
                         });
                     }
+                    reconciled_files.push(file.clone());
                     if let Some(pos) = h.files.iter().position(|f| f.path == file.path) {
                         h.files[pos] = file;
                     } else {
                         h.files.push(file);
                     }
+                    scrub_reverse_clones_for(&mut h.files, &pulse_path, file_deleted);
                     if h.timeline.len() >= 250 {
                         h.timeline.pop_front();
                     }
@@ -311,13 +402,37 @@ impl AppState {
                     h.timeline.push_back(event);
                 }
                 StreamEvent::BulkPulse {
+                    seq,
                     ts_ms,
                     repo_root,
+                    repo_name,
                     file_count,
-                    ..
+                    sample_paths,
                 } => {
                     h.last_event_ms = ts_ms;
-                    h.bulk_notices.insert(repo_root, (file_count, ts_ms));
+                    h.bulk_notices
+                        .insert(repo_root.clone(), (file_count, ts_ms));
+                    let sample = sample_paths
+                        .first()
+                        .map(|s| format!(" · {s}"))
+                        .unwrap_or_default();
+                    if h.timeline.len() >= 250 {
+                        h.timeline.pop_front();
+                    }
+                    h.timeline.push_back(TimelineEvent {
+                        seq,
+                        ts_ms,
+                        agent_id: None,
+                        agent_label: None,
+                        subagent_id: None,
+                        action: PulseAction::Edit,
+                        path: None,
+                        repo_root: Some(repo_root),
+                        line_start: None,
+                        line_end: None,
+                        exit_code: None,
+                        summary: format!("{repo_name}: bulk sync ({file_count} files{sample})"),
+                    });
                 }
                 StreamEvent::GitStats { repo, files, .. } => {
                     if let Some(pos) = h.repos.iter().position(|r| r.root == repo.root) {
@@ -326,9 +441,15 @@ impl AppState {
                         h.repos.push(repo);
                     }
                     for f in files {
+                        reconciled_files.push(f.clone());
+                        let f_path = f.path.clone();
+                        let f_del = f.deleted;
                         if let Some(pos) = h.files.iter().position(|x| x.path == f.path) {
                             h.files[pos] = f;
+                        } else if f.deleted {
+                            h.files.push(f);
                         }
+                        scrub_reverse_clones_for(&mut h.files, &f_path, f_del);
                     }
                     if let Some(InspectorState::Folder(ref mut fo)) = self.inspector
                         && fo.host_id == host_id
@@ -344,7 +465,13 @@ impl AppState {
                     }
                 }
                 StreamEvent::FilesPruned { paths, .. } => {
-                    h.files.retain(|f| !paths.contains(&f.path));
+                    let pruned_set: std::collections::HashSet<&str> =
+                        paths.iter().map(String::as_str).collect();
+                    h.files.retain(|f| !pruned_set.contains(f.path.as_str()));
+                    for f in &mut h.files {
+                        f.clones
+                            .retain(|c| !pruned_set.contains(c.peer_path.as_str()));
+                    }
                     if let Some(InspectorState::Folder(ref mut fo)) = self.inspector
                         && fo.host_id == host_id
                     {
@@ -354,7 +481,26 @@ impl AppState {
             }
         }
 
+        // Reconcile existing milestones: prune any alarm that just healed via FilePulse or GitStats
+        for f in &reconciled_files {
+            self.milestones.retain(|m| {
+                if m.host_id == host_id && m.path.as_deref() == Some(f.path.as_str()) {
+                    milestone_still_active(f, m.kind)
+                } else {
+                    true
+                }
+            });
+        }
+
+        // Append deduplicated new milestones
         for m in new_milestones {
+            if self
+                .milestones
+                .iter()
+                .any(|e| e.host_id == m.host_id && e.path == m.path && e.kind == m.kind)
+            {
+                continue;
+            }
             if self.milestones.len() >= MAX_MILESTONES {
                 self.milestones.remove(0);
             }
@@ -368,5 +514,6 @@ impl AppState {
                 diff_base,
             });
         }
+        ui_changed
     }
 }

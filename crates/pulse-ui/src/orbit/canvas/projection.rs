@@ -329,7 +329,12 @@ pub(super) fn anchor_active_drag_labels(
 
 pub(super) fn estimate_beacon_widths(a: &AgentInfo) -> (f32, f32) {
     let label_chars = a.label.chars().count().min(18);
-    let sub_chars = if a.subagents.is_empty() { 0 } else { 4 };
+    let active_subs = a
+        .subagents
+        .iter()
+        .filter(|s| matches!(s.status, AgentStatus::Working | AgentStatus::Blocked))
+        .count();
+    let sub_chars = if active_subs == 0 { 0 } else { 4 };
     let is_blocked = a.status == AgentStatus::Blocked;
     let has_err = a.bash_error_streak > 0
         || (a.status == AgentStatus::Working && a.last_exit_code.is_some_and(|c| c != 0));
@@ -349,8 +354,10 @@ pub(super) fn estimate_beacon_widths(a: &AgentInfo) -> (f32, f32) {
     } else {
         0
     };
-    let full_w = ((label_chars + sub_chars + state_chars + drift_chars) as f32 * 7.6 + 56.0)
+    let raw_full_w = ((label_chars + sub_chars + state_chars + drift_chars) as f32 * 7.6 + 56.0)
         .clamp(132.0, 340.0);
+    // Quantize to 24px buckets so rapid tool-name swaps don't bust the orbital layout cache.
+    let full_w = ((raw_full_w / 24.0).ceil() * 24.0).clamp(144.0, 360.0);
 
     let compact_label_chars = a.label.chars().count().min(12);
     let compact_suffix = if is_blocked {

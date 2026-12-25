@@ -161,6 +161,15 @@ pub fn build_equatorial_nameplate(spec: NameplateSpec<'_>) -> El {
             };
             row1 = row1.child(text(d_txt).font(TYPE_MONO).color(d_col));
         }
+    } else if file.deleted
+        && let Some(d) = session_delta
+        && d < 0
+    {
+        row1 = row1.child(
+            text(format!("({d}L)"))
+                .font(TYPE_MONO)
+                .color(pal.create_green),
+        );
     }
 
     let mut plate_inner = col()

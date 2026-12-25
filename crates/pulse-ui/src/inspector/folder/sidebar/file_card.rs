@@ -112,6 +112,13 @@ pub(super) fn explorer_file_card(
                     pal,
                 ));
             }
+            RefactoredKind::Retired { removed_lines } => {
+                badges = badges.child(mini_chip(
+                    format!("✓ retired (−{removed_lines}L)"),
+                    pal.create_green,
+                    pal,
+                ));
+            }
         }
     }
     if let Some(cl) = m.clones.first() {

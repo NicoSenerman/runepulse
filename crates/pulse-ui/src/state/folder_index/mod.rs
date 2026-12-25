@@ -100,6 +100,9 @@ pub enum RefactoredKind {
     Extracted {
         lines: u32,
     },
+    Retired {
+        removed_lines: u32,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -243,8 +246,14 @@ pub fn build_repo_explorer_index(
         meta.is_candidate = classify_candidate(meta);
         meta.urgency = compute_urgency(meta);
 
-        if let Some(RefactoredKind::Slimmed { delta, .. }) = meta.refactored {
-            total_slimmed_lines = total_slimmed_lines.saturating_add(delta);
+        match meta.refactored {
+            Some(RefactoredKind::Slimmed { delta, .. }) => {
+                total_slimmed_lines = total_slimmed_lines.saturating_add(delta);
+            }
+            Some(RefactoredKind::Retired { removed_lines }) => {
+                total_slimmed_lines = total_slimmed_lines.saturating_add(removed_lines);
+            }
+            _ => {}
         }
 
         if meta.is_changed {
@@ -314,6 +323,7 @@ pub fn build_repo_explorer_index(
                 crossed_below,
                 ..
             }) => 10_000 + crossed_below.map_or(0, |_| 5_000) + delta,
+            Some(RefactoredKind::Retired { removed_lines }) => 8_000 + removed_lines.min(5_000),
             Some(RefactoredKind::Extracted { lines }) => 1_000 + lines.min(400),
             None => 0,
         };

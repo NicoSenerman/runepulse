@@ -96,13 +96,12 @@ pub(super) fn make_file_meta(e: &TreeEntry, live: Option<&FileNode>) -> Explorer
 }
 
 pub(super) fn is_clean_slim(m: &ExplorerFileMeta) -> bool {
-    if m.deleted
-        || m.redacted
-        || m.is_doc
-        || m.signals.gutted_pct > 0
-        || is_generated_or_lockfile(&m.name)
-    {
+    if m.redacted || m.is_doc || m.signals.gutted_pct > 0 || is_generated_or_lockfile(&m.name) {
         return false;
+    }
+    if m.deleted {
+        let removed = m.lines_removed.max(m.baseline_line_count.unwrap_or(0));
+        return removed >= 20;
     }
     let (Some(cur), Some(base)) = (m.line_count, m.baseline_line_count) else {
         return false;
@@ -114,12 +113,14 @@ pub(super) fn classify_refactored(
     m: &ExplorerFileMeta,
     has_repo_slim: bool,
 ) -> Option<RefactoredKind> {
-    if m.deleted
-        || m.redacted
-        || m.is_doc
-        || m.signals.gutted_pct > 0
-        || is_generated_or_lockfile(&m.name)
-    {
+    if m.redacted || m.is_doc || m.signals.gutted_pct > 0 || is_generated_or_lockfile(&m.name) {
+        return None;
+    }
+    if m.deleted {
+        let removed_lines = m.lines_removed.max(m.baseline_line_count.unwrap_or(0));
+        if removed_lines >= 20 {
+            return Some(RefactoredKind::Retired { removed_lines });
+        }
         return None;
     }
     if let (Some(cur), Some(base)) = (m.line_count, m.baseline_line_count)
@@ -142,12 +143,14 @@ pub(super) fn classify_refactored(
             });
         }
     }
+    let is_new_module = m.last_action == Some(PulseAction::Create)
+        || matches!(m.git_status.as_deref(), Some("??" | "A" | "AM"));
     if has_repo_slim
-        && m.last_action == Some(PulseAction::Create)
+        && is_new_module
         && m.clone_count == 0
         && m.signals.is_empty()
         && let Some(lines) = m.line_count
-        && (15..=360).contains(&lines)
+        && (15..=399).contains(&lines)
     {
         return Some(RefactoredKind::Extracted { lines });
     }

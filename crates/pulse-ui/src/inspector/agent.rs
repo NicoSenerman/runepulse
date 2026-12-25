@@ -106,6 +106,43 @@ pub fn build_agent_popover_card(
         );
     }
 
+    if !a.subagents.is_empty() {
+        let mut sub_list = col().w_full().gap(4.0);
+        for sub in a.subagents.iter().take(8) {
+            let sub_col = pal.agent_status_color(sub.status);
+            let sub_name = sub.role.as_deref().unwrap_or(&sub.id);
+            let tool_hint = sub
+                .active_tool
+                .as_deref()
+                .map(|t| format!(" · {}", middle_truncate(t, 16)))
+                .unwrap_or_default();
+            sub_list = sub_list.child(
+                row()
+                    .key(format!("ag-pop-sub-{}-{}", a.id, sub.id))
+                    .w_full()
+                    .px(8.0)
+                    .py(4.0)
+                    .radius(pal.radii.control)
+                    .fill(pal.surface_alt)
+                    .items_center()
+                    .gap(6.0)
+                    .child(status_dot(5.5, sub_col))
+                    .child(
+                        text(format!("{}{}", middle_truncate(sub_name, 28), tool_hint))
+                            .font(TYPE_MONO)
+                            .color(pal.fg_dim),
+                    ),
+            );
+        }
+        card = card
+            .child(
+                text(format!("Subagents ({})", a.subagents.len()))
+                    .font(TYPE_HUD)
+                    .color(pal.muted),
+            )
+            .child(sub_list);
+    }
+
     if let Some(ref tail) = a.output_tail {
         card = card.child(
             col()

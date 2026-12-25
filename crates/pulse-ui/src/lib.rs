@@ -129,7 +129,6 @@ fn compute_hud_version(s: &AppState, effective_vp: [f32; 2]) -> u64 {
         host.files.len().hash(&mut h);
         host.active_agent_count().hash(&mut h);
         host.blocked_or_error_count().hash(&mut h);
-        host.last_event_ms.hash(&mut h);
     }
     h.finish()
 }
@@ -148,7 +147,6 @@ fn compute_bottom_version(s: &AppState, effective_vp: [f32; 2]) -> u64 {
         host.files.len().hash(&mut h);
         host.timeline.len().hash(&mut h);
         host.timeline.back().map(|e| e.seq).hash(&mut h);
-        host.last_event_ms.hash(&mut h);
     }
     h.finish()
 }
@@ -419,5 +417,185 @@ mod tests {
             plates_after > plates_before,
             "semantic zoom should reveal hidden burst labels (before={plates_before}, after={plates_after})"
         );
+    }
+
+    #[test]
+    fn stream_reconciles_healed_milestones_preserves_output_tail_and_scrubs_pruned_clones() {
+        use pulse_protocol::{
+            AgentInfo, AgentStatus, CloneLink, FileNode, FileSignals, PulseAction, RepoInfo,
+            StreamEvent, TimelineEvent,
+        };
+
+        let mut st = AppState::new_live();
+        st.seed_demo_fixture();
+        let hid = st.hosts[0].config.id.clone();
+        st.hosts[0].files.clear();
+        st.hosts[0].agents.clear();
+        st.milestones.clear();
+
+        // 1. AgentUpdate output_tail preserve-on-None + no-op skip + explicit clear
+        let base_agent = AgentInfo {
+            id: "ag-1".into(),
+            terminal_id: None,
+            pane_id: None,
+            session_id: None,
+            harness: "pi".into(),
+            label: "ag-1".into(),
+            workspace: None,
+            repo_root: None,
+            status: AgentStatus::Done,
+            blocked_reason: None,
+            active_tool: None,
+            active_path: None,
+            active_since_ms: None,
+            last_exit_code: Some(0),
+            output_tail: Some("vitest: 42 passed".into()),
+            subagents: Vec::new(),
+            updated_at_ms: 1000,
+            fg_pid: None,
+            bash_error_streak: 0,
+            mutated_folders: 0,
+            drifted_repo: None,
+        };
+        assert!(st.apply_stream_event(
+            &hid,
+            StreamEvent::AgentUpdate {
+                seq: 1,
+                agent: base_agent.clone(),
+            },
+        ));
+        let mut omitted = base_agent.clone();
+        omitted.output_tail = None;
+        omitted.updated_at_ms = 2000;
+        assert!(
+            !st.apply_stream_event(
+                &hid,
+                StreamEvent::AgentUpdate {
+                    seq: 2,
+                    agent: omitted
+                }
+            ),
+            "semantic no-op AgentUpdate should not trigger UI redraw"
+        );
+        assert_eq!(
+            st.hosts[0].agents[0].output_tail.as_deref(),
+            Some("vitest: 42 passed")
+        );
+        let mut cleared = base_agent;
+        cleared.output_tail = Some(String::new());
+        cleared.status = AgentStatus::Working;
+        assert!(st.apply_stream_event(
+            &hid,
+            StreamEvent::AgentUpdate {
+                seq: 3,
+                agent: cleared,
+            },
+        ));
+        assert_eq!(st.hosts[0].agents[0].output_tail, None);
+
+        // 2. Transient GUT milestone heals cleanly when GitStats zeroes gutted_pct
+        let mut gutted = FileNode {
+            path: "/repo/a.ts".into(),
+            repo_root: "/repo".into(),
+            rel_path: "a.ts".into(),
+            folder: "".into(),
+            filename: "a.ts".into(),
+            last_action: PulseAction::Edit,
+            last_agent_id: None,
+            last_agent_label: None,
+            touching_agents: Vec::new(),
+            git_status: Some("M".into()),
+            lines_added: 10,
+            lines_removed: 900,
+            redacted: false,
+            deleted: false,
+            first_seen_ms: 1000,
+            last_touched_ms: 1000,
+            last_mutated_ms: Some(1000),
+            touch_count: 1,
+            last_line: None,
+            line_count: Some(20),
+            baseline_line_count: Some(920),
+            recent_mutations_3m: 1,
+            thrash_score: 0,
+            active_mutators: Vec::new(),
+            clones: vec![CloneLink {
+                peer_path: "/repo/b.ts".into(),
+                shared_lines: 20,
+                line_start: 1,
+                peer_line_start: 1,
+                is_stem_twin: false,
+            }],
+            signals: FileSignals {
+                gutted_pct: 98,
+                ..Default::default()
+            },
+        };
+        let ev = TimelineEvent {
+            seq: 4,
+            ts_ms: 1000,
+            agent_id: None,
+            agent_label: None,
+            subagent_id: None,
+            action: PulseAction::Edit,
+            path: Some("/repo/a.ts".into()),
+            repo_root: Some("/repo".into()),
+            line_start: None,
+            line_end: None,
+            exit_code: None,
+            summary: "edit".into(),
+        };
+        st.apply_stream_event(
+            &hid,
+            StreamEvent::FilePulse {
+                seq: 4,
+                file: gutted.clone(),
+                event: ev,
+            },
+        );
+        assert!(
+            st.milestones
+                .iter()
+                .any(|m| m.kind == crate::state::MilestoneKind::CodeGutted)
+        );
+        gutted.signals.gutted_pct = 0;
+        st.apply_stream_event(
+            &hid,
+            StreamEvent::GitStats {
+                seq: 5,
+                repo: RepoInfo {
+                    root: "/repo".into(),
+                    name: "repo".into(),
+                    branch: Some("main".into()),
+                    dirty_files: 1,
+                    last_activity_ms: 1500,
+                },
+                files: vec![gutted],
+            },
+        );
+        assert!(
+            !st.milestones
+                .iter()
+                .any(|m| m.kind == crate::state::MilestoneKind::CodeGutted),
+            "healed CodeGutted milestone must be pruned"
+        );
+
+        // 3. FilesPruned scrubs dangling CloneLinks pointing at pruned peer
+        st.apply_stream_event(
+            &hid,
+            StreamEvent::FilesPruned {
+                seq: 6,
+                paths: vec!["/repo/b.ts".into()],
+            },
+        );
+        assert!(st.hosts[0].files[0].clones.is_empty());
+
+        // 4. Test & doc files do not trigger ThresholdCrossed
+        let mut test_f = st.hosts[0].files[0].clone();
+        test_f.rel_path = "tests/big.test.ts".into();
+        test_f.filename = "big.test.ts".into();
+        test_f.baseline_line_count = Some(300);
+        test_f.line_count = Some(500);
+        assert_eq!(crate::orbit::metrics::crossed_threshold(&test_f), None);
     }
 }

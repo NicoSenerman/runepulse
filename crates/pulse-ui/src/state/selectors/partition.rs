@@ -280,6 +280,35 @@ pub fn partition_host_repos<'a>(
         primary = kept;
     }
 
+    // Surface recent BulkPulse repos in the quiet dock even when bulk suppression kept
+    // individual files out of `h.files` (e.g. clean `git merge` or massive refactor sweep).
+    if allow_docking {
+        for (bulk_root, &(count, ts)) in &h.bulk_notices {
+            if now_ms.saturating_sub(ts) >= 20_000 {
+                continue;
+            }
+            let already_shown = primary.iter().any(|b| b.root == bulk_root.as_str())
+                || quiet_repos.iter().any(|q| q.root == bulk_root.as_str());
+            if !already_shown {
+                let repo_name = h
+                    .repos
+                    .iter()
+                    .find(|r| r.root == *bulk_root)
+                    .map(|r| r.name.as_str())
+                    .unwrap_or_else(|| bulk_root.rsplit('/').next().unwrap_or(bulk_root));
+                quiet_repos.push(QuietRepoSummary {
+                    root: bulk_root.as_str(),
+                    repo_name,
+                    edits: count,
+                    reads: 0,
+                    bloated: 0,
+                    max_bloated_lines: 0,
+                    last_touched_ms: ts,
+                });
+            }
+        }
+    }
+
     PartitionedRepos {
         primary,
         quiet_repos,

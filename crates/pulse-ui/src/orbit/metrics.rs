@@ -1,9 +1,11 @@
 use pulse_protocol::{FileNode, PulseAction};
 
+use crate::state::is_doc_file;
 use crate::theme::{Palette, lerp_rgb};
 
 pub const FILE_TTL_MS: u64 = 30 * 60 * 1000;
 pub const DELETED_TTL_MS: u64 = 5 * 60 * 1000;
+pub const RETIRED_DELETED_TTL_MS: u64 = 15 * 60 * 1000;
 pub const READ_TTL_MS: u64 = 3 * 60 * 1000;
 pub const BLOAT_WARN_LINES: u32 = 400;
 pub const BLOAT_HIGH_LINES: u32 = 800;
@@ -23,7 +25,14 @@ pub fn is_mutation_file(file: &FileNode) -> bool {
 
 pub fn file_ttl_ms(file: &FileNode) -> u64 {
     if file.deleted {
-        DELETED_TTL_MS
+        let removed = file
+            .lines_removed
+            .max(file.baseline_line_count.unwrap_or(0));
+        if removed >= 50 {
+            RETIRED_DELETED_TTL_MS
+        } else {
+            DELETED_TTL_MS
+        }
     } else if is_mutation_file(file) {
         FILE_TTL_MS
     } else {
@@ -92,7 +101,15 @@ pub fn orb_mass_radius(file: &FileNode) -> f32 {
     if is_generated_or_lockfile(&file.filename) {
         return 24.0;
     }
-    let lc = file.line_count.unwrap_or(120).max(40) as f32;
+    let lc = file
+        .line_count
+        .or_else(|| {
+            file.deleted
+                .then(|| file.baseline_line_count.unwrap_or(file.lines_removed))
+                .filter(|&n| n > 0)
+        })
+        .unwrap_or(120)
+        .max(40) as f32;
     let r = 25.0 + 16.5 * (lc.log10() - 1.60).max(0.0);
     r.clamp(25.0, 60.0)
 }
@@ -135,6 +152,7 @@ pub fn effective_bloat_tier(file: &FileNode) -> f32 {
     if !is_mutation_file(file)
         || is_generated_or_lockfile(&file.filename)
         || is_test_source_path(&file.rel_path, &file.filename)
+        || is_doc_file(&file.filename)
     {
         return 0.0;
     }
@@ -147,6 +165,10 @@ pub fn is_bloated_alarm(file: &FileNode) -> bool {
 
 /// Net line change since session start (`line_count - baseline_line_count`).
 pub fn session_line_delta(file: &FileNode) -> Option<i32> {
+    if file.deleted {
+        let removed = file.baseline_line_count.unwrap_or(file.lines_removed);
+        return (removed > 0).then_some(-(removed as i32));
+    }
     let cur = file.line_count? as i32;
     let base = file.baseline_line_count? as i32;
     Some(cur - base)
@@ -176,7 +198,11 @@ pub fn growth_norm(file: &FileNode) -> f32 {
 
 /// Returns `Some(800)` or `Some(400)` if a mutated source file crossed a monolith threshold *during this session*.
 pub fn crossed_threshold(file: &FileNode) -> Option<u32> {
-    if !is_mutation_file(file) || is_generated_or_lockfile(&file.filename) {
+    if !is_mutation_file(file)
+        || is_generated_or_lockfile(&file.filename)
+        || is_test_source_path(&file.rel_path, &file.filename)
+        || is_doc_file(&file.filename)
+    {
         return None;
     }
     let cur = file.line_count?;

@@ -6,11 +6,12 @@ use pulse_protocol::{AgentInfo, FileNode, RepoInfo, TimelineEvent};
 
 use crate::orbit::metrics::{
     BLOAT_WARN_LINES, crossed_threshold, file_ttl_ms, is_bloated_alarm, is_contested,
-    is_generated_or_lockfile, is_mutation_file,
+    is_generated_or_lockfile, is_mutation_file, is_test_source_path,
 };
 
 use super::{
     AppState, AwaySummary, HostRuntime, InspectorState, MilestoneKind, SelectedHost, StageFilter,
+    is_doc_file,
 };
 
 pub use partition::{
@@ -133,6 +134,8 @@ pub fn filter_live_files<'a>(s: &AppState, h: &'a HostRuntime, now: u64) -> Vec<
             StageFilter::EditsOnly => is_mutation_file(f),
             StageFilter::LargeFiles => {
                 !is_generated_or_lockfile(&f.filename)
+                    && !is_test_source_path(&f.rel_path, &f.filename)
+                    && !is_doc_file(&f.filename)
                     && f.line_count.is_some_and(|n| n >= BLOAT_WARN_LINES)
             }
         })
