@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use crate::git::{find_git_root, git_show_head_file};
 use crate::security::{is_secret_path, read_safe_file};
 
 use super::{AppState, now_ms};
@@ -35,6 +36,33 @@ impl BaselineCache {
     pub(super) fn remove(&mut self, path: &str) {
         if let Some(removed) = self.entries.remove(path) {
             self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+        }
+    }
+
+    /// Resets an untracked/added file's session baseline to empty (`0L`) when a raced write
+    /// mistakenly captured post-write content as `session_content`.
+    pub(super) fn reset_session_empty(&mut self, path: &str, ts: u64) {
+        if let Some(existing) = self.entries.get_mut(path) {
+            let old_bytes = existing.approx_bytes;
+            existing.session_content = Some(String::new());
+            let new_bytes = existing.turn_content.as_ref().map_or(0, String::len);
+            existing.approx_bytes = new_bytes;
+            existing.last_used_ms = ts;
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes);
+        } else {
+            self.entries.insert(
+                path.to_string(),
+                FileBaseline {
+                    session_content: Some(String::new()),
+                    turn_content: Some(String::new()),
+                    has_preexisting_dirty: false,
+                    approx_bytes: 0,
+                    last_used_ms: ts,
+                },
+            );
         }
     }
 
@@ -114,6 +142,40 @@ impl AppState {
         let content = if needs_session && is_new_create {
             // Brand-new file: session baseline is empty (0 lines), never its post-write contents.
             Some(String::new())
+        } else if needs_session && is_turn_boundary {
+            // If a hook arrived after a fast write/edit already hit disk, prefer git HEAD when
+            // the file wasn't previously dirty so baseline reflects pre-edit content.
+            let preexisting_dirty = {
+                let inner = self.inner.read().await;
+                inner
+                    .files
+                    .get(&path_str)
+                    .and_then(|f| f.git_status.as_ref())
+                    .is_some()
+                    || inner.dirty_paths.values().any(|s| s.contains(&path_str))
+            };
+            let head_content = if !preexisting_dirty
+                && let Some(root) = find_git_root(path)
+                && let Ok(rel) = path.strip_prefix(&root)
+            {
+                let rel_s = rel.to_string_lossy().into_owned();
+                git_show_head_file(&root, &rel_s, BASELINE_FILE_CAP_BYTES as usize).await
+            } else {
+                None
+            };
+            if head_content.is_some() {
+                head_content
+            } else {
+                let path_owned = path.to_path_buf();
+                tokio::task::spawn_blocking(move || {
+                    read_safe_file(&path_owned, BASELINE_FILE_CAP_BYTES)
+                        .ok()
+                        .and_then(|r| r.content)
+                })
+                .await
+                .ok()
+                .flatten()
+            }
         } else {
             let path_owned = path.to_path_buf();
             tokio::task::spawn_blocking(move || {

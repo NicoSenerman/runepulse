@@ -21,7 +21,7 @@ use crate::config::DaemonConfig;
 use crate::git::find_git_root;
 use crate::security::PathJail;
 
-pub use agents::default_agent_info;
+pub use agents::{default_agent_info, merge_subagents_with_ttl};
 pub use baseline::FileBaseline;
 pub use files::{BULK_THRESHOLD, FilePulseInput};
 
@@ -50,7 +50,11 @@ pub(in crate::state) struct InnerState {
     pub(in crate::state) baselines: baseline::BaselineCache,
     pub(in crate::state) dirty_paths: HashMap<String, HashSet<String>>,
     pub(in crate::state) untracked_paths: HashMap<String, HashSet<String>>,
+    pub(in crate::state) git_initialized_repos: HashSet<String>,
+    pub(in crate::state) seen_deleted_paths: HashMap<String, HashSet<String>>,
     pub(in crate::state) last_hook_ms: HashMap<String, u64>,
+    pub(in crate::state) last_fs_mutation_ms: HashMap<String, u64>,
+    pub(in crate::state) bulk_grace_until_ms: HashMap<String, u64>,
     pub(in crate::state) bulk_windows: HashMap<String, BulkWindow>,
     pub(in crate::state) mutation_times: HashMap<String, VecDeque<u64>>,
     pub(in crate::state) mutating_agents: HashMap<String, HashMap<String, u64>>,
@@ -73,7 +77,11 @@ impl Default for InnerState {
             baselines: baseline::BaselineCache::default(),
             dirty_paths: HashMap::new(),
             untracked_paths: HashMap::new(),
+            git_initialized_repos: HashSet::new(),
+            seen_deleted_paths: HashMap::new(),
             last_hook_ms: HashMap::new(),
+            last_fs_mutation_ms: HashMap::new(),
+            bulk_grace_until_ms: HashMap::new(),
             bulk_windows: HashMap::new(),
             mutation_times: HashMap::new(),
             mutating_agents: HashMap::new(),
@@ -125,7 +133,9 @@ impl AppState {
     }
 
     pub fn trigger_git_refresh_root(&self, root: PathBuf) {
-        let _ = self.git_refresh_tx.send(root);
+        if let Some(git_root) = find_git_root(&root) {
+            let _ = self.git_refresh_tx.send(git_root);
+        }
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<StreamEvent> {

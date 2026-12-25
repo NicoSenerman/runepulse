@@ -99,6 +99,10 @@ impl PathJail {
     pub fn is_within_roots(&self, canonical: &Path) -> bool {
         self.roots.iter().any(|r| canonical.starts_with(r))
     }
+
+    pub fn is_jail_root(&self, canonical: &Path) -> bool {
+        self.roots.iter().any(|r| r == canonical)
+    }
 }
 
 pub fn is_secret_path(path: &Path) -> bool {
@@ -165,7 +169,38 @@ pub fn is_secret_path(path: &Path) -> bool {
             .unwrap_or_default();
         let is_code = matches!(
             ext.as_str(),
-            "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "md" | "c" | "h" | "cpp" | "java"
+            "rs" | "ts"
+                | "tsx"
+                | "js"
+                | "jsx"
+                | "mjs"
+                | "cjs"
+                | "mts"
+                | "cts"
+                | "py"
+                | "go"
+                | "md"
+                | "mdx"
+                | "c"
+                | "h"
+                | "cc"
+                | "cpp"
+                | "hpp"
+                | "java"
+                | "kt"
+                | "swift"
+                | "rb"
+                | "php"
+                | "cs"
+                | "zig"
+                | "css"
+                | "scss"
+                | "sass"
+                | "less"
+                | "html"
+                | "svelte"
+                | "vue"
+                | "astro"
         );
         if !is_code {
             return true;
@@ -278,34 +313,46 @@ pub fn count_str_lines(text: &str) -> u32 {
 }
 
 pub fn count_safe_file_lines(path: &Path) -> Option<u32> {
+    probe_safe_file_lines(path).0
+}
+
+/// Counts lines in a regular non-secret file while reporting whether NUL bytes marked it binary
+/// (without conflating oversized >2 MB text files with binaries).
+pub fn probe_safe_file_lines(path: &Path) -> (Option<u32>, bool) {
     if is_secret_path(path) {
-        return None;
+        return (None, false);
     }
-    let mut file = OpenOptions::new()
+    let Ok(mut file) = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
-        .ok()?;
-    let meta = file.metadata().ok()?;
+    else {
+        return (None, false);
+    };
+    let Ok(meta) = file.metadata() else {
+        return (None, false);
+    };
     if !meta.is_file() || meta.len() > MAX_LINE_COUNT_BYTES {
-        return None;
+        return (None, false);
     }
     let mut buf = [0u8; 8192];
     let mut total_bytes: u64 = 0;
     let mut newlines: u32 = 0;
     let mut last_byte: Option<u8> = None;
     loop {
-        let n = file.read(&mut buf).ok()?;
+        let Ok(n) = file.read(&mut buf) else {
+            return (None, false);
+        };
         if n == 0 {
             break;
         }
         let chunk = &buf[..n];
         if chunk.contains(&0) {
-            return None;
+            return (None, true);
         }
         total_bytes += n as u64;
         if total_bytes > MAX_LINE_COUNT_BYTES {
-            return None;
+            return (None, false);
         }
         for &b in chunk {
             if b == b'\n' {
@@ -314,11 +361,20 @@ pub fn count_safe_file_lines(path: &Path) -> Option<u32> {
         }
         last_byte = Some(chunk[n - 1]);
     }
-    match last_byte {
+    let lines = match last_byte {
         None => Some(0),
         Some(b'\n') => Some(newlines),
         Some(_) => Some(newlines.saturating_add(1)),
-    }
+    };
+    (lines, false)
+}
+
+/// Result of reading a newline-delimited frame with a byte cap.
+pub enum CappedLine {
+    Complete(String),
+    /// Frame exceeded `max_bytes`; carries a small UTF-8 prefix so callers can rescue metadata
+    /// (e.g. `toolCallId` on oversized `tool_execution_end` frames) without buffering megabytes.
+    OverflowPrefix(String),
 }
 
 /// Reads a single newline-delimited line up to `max_bytes`, discarding oversized frames.
@@ -327,6 +383,19 @@ pub async fn read_line_capped<R: AsyncBufRead + Unpin>(
     buf: &mut Vec<u8>,
     max_bytes: usize,
 ) -> std::io::Result<Option<String>> {
+    match read_line_or_overflow_prefix(reader, buf, max_bytes, 0).await? {
+        None => Ok(None),
+        Some(CappedLine::Complete(s)) => Ok(Some(s)),
+        Some(CappedLine::OverflowPrefix(_)) => Ok(Some(String::new())),
+    }
+}
+
+pub async fn read_line_or_overflow_prefix<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+    overflow_prefix_bytes: usize,
+) -> std::io::Result<Option<CappedLine>> {
     buf.clear();
     let mut overflowed = false;
     loop {
@@ -342,6 +411,10 @@ pub async fn read_line_capped<R: AsyncBufRead + Unpin>(
             if !overflowed && buf.len() + chunk.len() <= max_bytes {
                 buf.extend_from_slice(chunk);
             } else {
+                if !overflowed && overflow_prefix_bytes > 0 && buf.len() < overflow_prefix_bytes {
+                    let take = (overflow_prefix_bytes - buf.len()).min(chunk.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                }
                 overflowed = true;
             }
             let consumed = nl + 1;
@@ -352,15 +425,24 @@ pub async fn read_line_capped<R: AsyncBufRead + Unpin>(
             if !overflowed && buf.len() + len <= max_bytes {
                 buf.extend_from_slice(available);
             } else {
+                if !overflowed && overflow_prefix_bytes > 0 && buf.len() < overflow_prefix_bytes {
+                    let take = (overflow_prefix_bytes - buf.len()).min(len);
+                    buf.extend_from_slice(&available[..take]);
+                }
                 overflowed = true;
             }
             reader.consume(len);
         }
     }
     if overflowed {
-        return Ok(Some(String::new()));
+        let keep = buf.len().min(overflow_prefix_bytes);
+        return Ok(Some(CappedLine::OverflowPrefix(
+            String::from_utf8_lossy(&buf[..keep]).into_owned(),
+        )));
     }
-    Ok(Some(String::from_utf8_lossy(buf).into_owned()))
+    Ok(Some(CappedLine::Complete(
+        String::from_utf8_lossy(buf).into_owned(),
+    )))
 }
 
 #[cfg(test)]
@@ -431,8 +513,10 @@ mod tests {
         assert!(is_secret_path(Path::new("/a/.kube/config")));
         assert!(is_secret_path(Path::new("/a/b/auth.json")));
         assert!(is_secret_path(Path::new("/a/b/app-secrets.json")));
+        assert!(is_secret_path(Path::new("/a/b/api-tokens.yaml")));
         assert!(is_secret_path(Path::new("/a/b/terraform.tfstate")));
         assert!(!is_secret_path(Path::new("/a/b/tokens.rs")));
+        assert!(!is_secret_path(Path::new("/a/b/theme-tokens.css")));
         assert!(!is_secret_path(Path::new("/a/b/main.rs")));
     }
 

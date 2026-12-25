@@ -256,6 +256,8 @@ async fn poll_herdr_core_once(
                     let eff_status =
                         if info.status == AgentStatus::Blocked && status == AgentStatus::Working {
                             AgentStatus::Blocked
+                        } else if info.status == AgentStatus::Done && status == AgentStatus::Idle {
+                            AgentStatus::Done
                         } else {
                             status
                         };

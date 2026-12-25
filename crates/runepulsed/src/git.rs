@@ -253,9 +253,11 @@ pub fn check_ignored_batch_blocking(root: &Path, rel_paths: &[String]) -> HashSe
 
 /// Runs `git status --porcelain=v1 --branch -z -uall` and `git diff HEAD --numstat` concurrently,
 /// cutting 4 sequential git subprocesses down to 2 parallel calls.
+/// Returns `None` if `git status` fails (timeout, lock, or non-git directory) so callers never
+/// misinterpret a failed poll as a clean commit.
 pub async fn repo_branch_and_status_numstat(
     root: &Path,
-) -> (Option<String>, HashMap<String, GitFileStat>) {
+) -> Option<(Option<String>, HashMap<String, GitFileStat>)> {
     let status_fut = run_git(
         root,
         &["status", "--porcelain=v1", "--branch", "-z", "-uall"],
@@ -286,14 +288,28 @@ pub async fn repo_branch_and_status_numstat(
     };
 
     let (porcelain, numstat) = tokio::join!(status_fut, diff_fut);
+    let porcelain = porcelain?;
     let mut map: HashMap<String, GitFileStat> = HashMap::new();
-    let branch = porcelain
-        .as_deref()
-        .and_then(|p| parse_porcelain_z(p, &mut map));
+    let branch = parse_porcelain_z(&porcelain, &mut map);
     if let Some(ns) = numstat {
         parse_numstat_z(&ns, &mut map);
     }
-    (branch, map)
+    Some((branch, map))
+}
+
+pub async fn is_path_tracked_in_git(root: &Path, rel: &str) -> bool {
+    run_git(root, &["ls-files", "--error-unmatch", "--", rel])
+        .await
+        .is_some()
+}
+
+pub async fn git_show_head_file(root: &Path, rel: &str, max_bytes: usize) -> Option<String> {
+    let spec = format!("HEAD:{rel}");
+    let content = run_git(root, &["show", &spec]).await?;
+    if content.len() > max_bytes || content.as_bytes().contains(&0) {
+        return None;
+    }
+    Some(content)
 }
 
 pub async fn file_head_diff(root: &Path, rel: &str) -> Option<(String, u32, u32)> {

@@ -12,16 +12,16 @@ use tokio::sync::mpsc;
 
 use crate::git::{check_ignored_batch_blocking, find_git_root, repo_branch_and_status_numstat};
 use crate::noise::is_fs_only_noise_path;
-use crate::state::AppState;
+use crate::state::{AppState, BULK_THRESHOLD};
 
-use events::{flush_coalesced_batch, handle_raw_fs_event};
+use events::{flush_coalesced_batch, handle_raw_fs_event, queue_synthetic_event};
 use ignore_cache::{RepoIgnoreCache, collect_watchable_dirs};
 
 const MAX_DIRS_PER_REPO: usize = 450;
 const COALESCE_TICK_MS: u64 = 150;
 
 enum WatchCmd {
-    AddSubtree(PathBuf),
+    AddSubtree { path: PathBuf, scan_new_files: bool },
     RemoveDir(PathBuf),
 }
 
@@ -31,6 +31,7 @@ pub fn spawn_watcher_and_git_worker(
     mut git_rx: mpsc::UnboundedReceiver<PathBuf>,
 ) {
     let (fs_tx, mut fs_rx) = mpsc::unbounded_channel::<Event>();
+    let (synth_tx, mut synth_rx) = mpsc::unbounded_channel::<(PathBuf, PulseAction)>();
     let (watch_cmd_tx, mut watch_cmd_rx) = mpsc::unbounded_channel::<WatchCmd>();
     let watched_dirs_shared: Arc<RwLock<HashSet<PathBuf>>> = Arc::new(RwLock::new(HashSet::new()));
 
@@ -43,6 +44,7 @@ pub fn spawn_watcher_and_git_worker(
     // Filtered non-recursive notify watch manager with unwatch/re-watch support
     let state_w = Arc::clone(&state);
     let watched_dirs_mgr = Arc::clone(&watched_dirs_shared);
+    let synth_tx_mgr = synth_tx.clone();
     tokio::spawn(async move {
         let mut watcher: Option<RecommendedWatcher> = watcher_res.ok();
         let mut watched_repos: HashSet<PathBuf> = HashSet::new();
@@ -69,7 +71,7 @@ pub fn spawn_watcher_and_git_worker(
                     state_w.trigger_git_refresh_root(root);
                 }
                 Some(cmd) = watch_cmd_rx.recv() => match cmd {
-                    WatchCmd::AddSubtree(subdir) => {
+                    WatchCmd::AddSubtree { path: subdir, scan_new_files } => {
                         if is_fs_only_noise_path(&subdir) {
                             continue;
                         }
@@ -95,7 +97,52 @@ pub fn spawn_watcher_and_git_worker(
                         })
                         .await
                         .unwrap_or_default();
-                        attach_watches(&mut watcher, &watched_dirs_mgr, dirs);
+                        let repo_budget = if let Some(gr) = find_git_root(&subdir) {
+                            let current_for_repo = watched_dirs_mgr
+                                .read()
+                                .map(|g| g.iter().filter(|d| d.starts_with(&gr)).count())
+                                .unwrap_or(0);
+                            MAX_DIRS_PER_REPO.saturating_sub(current_for_repo)
+                        } else {
+                            64
+                        };
+                        let bounded_dirs: Vec<PathBuf> = dirs.into_iter().take(repo_budget).collect();
+                        attach_watches(&mut watcher, &watched_dirs_mgr, bounded_dirs.clone());
+                        if scan_new_files && !bounded_dirs.is_empty() {
+                            // Catch files written inside a brand-new folder during the async watch
+                            // attach window; route through the coalescer so `.gitignore`, dedup,
+                            // and `BULK_THRESHOLD` still apply cleanly.
+                            let max_scan = BULK_THRESHOLD + 2;
+                            let found = tokio::task::spawn_blocking(move || {
+                                let mut out = Vec::new();
+                                for dir in bounded_dirs {
+                                    let Ok(rd) = std::fs::read_dir(&dir) else {
+                                        continue;
+                                    };
+                                    for entry in rd.flatten() {
+                                        if out.len() >= max_scan {
+                                            return out;
+                                        }
+                                        let Ok(ft) = entry.file_type() else {
+                                            continue;
+                                        };
+                                        if !ft.is_file() {
+                                            continue;
+                                        }
+                                        let p = entry.path();
+                                        if !is_fs_only_noise_path(&p) {
+                                            out.push(p);
+                                        }
+                                    }
+                                }
+                                out
+                            })
+                            .await
+                            .unwrap_or_default();
+                            for p in found {
+                                let _ = synth_tx_mgr.send((p, PulseAction::Create));
+                            }
+                        }
                     }
                     WatchCmd::RemoveDir(dir) => {
                         let stale: Vec<PathBuf> = watched_dirs_mgr
@@ -143,6 +190,9 @@ pub fn spawn_watcher_and_git_worker(
                         &mut pending,
                         &mut ignore_caches,
                     );
+                }
+                Some((path, action)) = synth_rx.recv() => {
+                    queue_synthetic_event(&mut pending, path, action);
                 }
                 _ = flush_tick.tick() => {
                     if pending.is_empty() {
@@ -223,6 +273,8 @@ pub async fn refresh_repo_git_stats(state: &Arc<AppState>, root: &Path) {
     .await
     .unwrap_or_else(|_| root.to_path_buf());
 
-    let (branch, stats) = repo_branch_and_status_numstat(&canon_root).await;
+    let Some((branch, stats)) = repo_branch_and_status_numstat(&canon_root).await else {
+        return;
+    };
     state.apply_git_stats(&canon_root, branch, stats).await;
 }

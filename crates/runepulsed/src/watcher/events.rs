@@ -48,6 +48,23 @@ fn queue_path(pending: &mut HashMap<PathBuf, PulseAction>, path: PathBuf, action
         .or_insert(action);
 }
 
+pub(super) fn queue_synthetic_event(
+    pending: &mut HashMap<PathBuf, PulseAction>,
+    path: PathBuf,
+    action: PulseAction,
+) {
+    queue_path(pending, path, action);
+}
+
+fn action_sort_rank(action: PulseAction) -> u8 {
+    match action {
+        PulseAction::Create => 0,
+        PulseAction::Edit => 1,
+        PulseAction::Delete => 2,
+        _ => 3,
+    }
+}
+
 pub(super) fn handle_raw_fs_event(
     ev: Event,
     watched_dirs: &Arc<RwLock<HashSet<PathBuf>>>,
@@ -59,7 +76,10 @@ pub(super) fn handle_raw_fs_event(
         EventKind::Create(CreateKind::Folder) => {
             for p in ev.paths {
                 if !is_fs_only_noise_path(&p) {
-                    let _ = watch_cmd_tx.send(WatchCmd::AddSubtree(p));
+                    let _ = watch_cmd_tx.send(WatchCmd::AddSubtree {
+                        path: p,
+                        scan_new_files: true,
+                    });
                 }
             }
         }
@@ -73,7 +93,10 @@ pub(super) fn handle_raw_fs_event(
                 invalidate_if_gitignore(&p, ignore_caches);
                 if p.is_dir() {
                     if !is_fs_only_noise_path(&p) {
-                        let _ = watch_cmd_tx.send(WatchCmd::AddSubtree(p));
+                        let _ = watch_cmd_tx.send(WatchCmd::AddSubtree {
+                            path: p,
+                            scan_new_files: true,
+                        });
                     }
                     continue;
                 }
@@ -105,7 +128,10 @@ pub(super) fn handle_raw_fs_event(
                     invalidate_if_gitignore(&p, ignore_caches);
                     if p.is_dir() {
                         if !is_fs_only_noise_path(&p) {
-                            let _ = watch_cmd_tx.send(WatchCmd::AddSubtree(p));
+                            let _ = watch_cmd_tx.send(WatchCmd::AddSubtree {
+                                path: p,
+                                scan_new_files: false,
+                            });
                         }
                     } else {
                         queue_path(pending, p, PulseAction::Edit);
@@ -124,7 +150,10 @@ pub(super) fn handle_raw_fs_event(
                     invalidate_if_gitignore(&new, ignore_caches);
                     if new.is_dir() {
                         if !is_fs_only_noise_path(&new) {
-                            let _ = watch_cmd_tx.send(WatchCmd::AddSubtree(new));
+                            let _ = watch_cmd_tx.send(WatchCmd::AddSubtree {
+                                path: new,
+                                scan_new_files: false,
+                            });
                         }
                     } else {
                         queue_path(pending, new, PulseAction::Edit);
@@ -136,7 +165,10 @@ pub(super) fn handle_raw_fs_event(
                     invalidate_if_gitignore(&p, ignore_caches);
                     if p.is_dir() {
                         if !is_fs_only_noise_path(&p) {
-                            let _ = watch_cmd_tx.send(WatchCmd::AddSubtree(p));
+                            let _ = watch_cmd_tx.send(WatchCmd::AddSubtree {
+                                path: p,
+                                scan_new_files: false,
+                            });
                         }
                     } else if is_known_dir(watched_dirs, &p) {
                         let _ = watch_cmd_tx.send(WatchCmd::RemoveDir(p));
@@ -221,16 +253,28 @@ pub(super) async fn flush_coalesced_batch(
         }
     }
 
-    for (root, events) in by_repo_events {
+    for (root, mut events) in by_repo_events {
         if events.len() > BULK_THRESHOLD {
             let paths = events.into_iter().map(|(p, _)| p).collect();
             state.record_bulk_fs_burst(&root, paths).await;
             continue;
         }
+        // Always flush Create before Edit/Delete so vertical splits populate sibling LOC
+        // before the trimmed monolith evaluates `gutted_pct`.
+        events.sort_by(|a, b| {
+            action_sort_rank(a.1)
+                .cmp(&action_sort_rank(b.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
         for (path, action) in events {
             emit_fs_pulse(state, &path, action).await;
         }
     }
+    loose_events.sort_by(|a, b| {
+        action_sort_rank(a.1)
+            .cmp(&action_sort_rank(b.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
     for (path, action) in loose_events {
         emit_fs_pulse(state, &path, action).await;
     }

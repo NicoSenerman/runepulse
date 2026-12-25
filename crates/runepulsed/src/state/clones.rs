@@ -4,12 +4,15 @@ use pulse_protocol::CloneLink;
 
 const WINDOW_LINES: usize = 8;
 const MIN_SHARED_LINES: u32 = 9;
+const MIN_SHARED_TEST_LINES: u32 = 18;
 const MAX_NORMALIZED_LINES: usize = 1200;
 const MAX_PEERS_PER_REPO: usize = 60;
+const MAX_MULTILINE_IMPORT_LINES: usize = 40;
 
 #[derive(Clone, Debug)]
 pub(in crate::state) struct FileFingerprint {
     pub filename: String,
+    pub is_test: bool,
     /// Sliding 8-line FNV-1a hash -> earliest 1-based original line number.
     pub windows: HashMap<u64, u32>,
 }
@@ -113,14 +116,39 @@ impl CloneIndex {
 
 /// Pure function (safe to run inside `spawn_blocking`): normalizes source lines into compact
 /// per-line FNV-1a hashes (zero per-line heap allocation) and hashes 8-line sliding windows.
-pub(in crate::state) fn build_fingerprint(filename: String, content: &str) -> FileFingerprint {
+pub(in crate::state) fn build_fingerprint(
+    filename: String,
+    is_test: bool,
+    content: &str,
+) -> FileFingerprint {
     let mut norm: Vec<(u32, u64)> = Vec::new();
+    let mut import_depth: usize = 0;
+    let mut import_lines_skipped: usize = 0;
     for (idx, raw) in content.lines().enumerate() {
         if norm.len() >= MAX_NORMALIZED_LINES {
             break;
         }
         let t = raw.trim();
-        if is_trivial_line(t) {
+        if import_depth > 0 {
+            if is_top_level_code_start(t) || import_lines_skipped >= MAX_MULTILINE_IMPORT_LINES {
+                import_depth = 0;
+                import_lines_skipped = 0;
+            } else {
+                let (opens, closes) = import_delim_counts(t);
+                import_depth = import_depth.saturating_add(opens).saturating_sub(closes);
+                import_lines_skipped += 1;
+                continue;
+            }
+        }
+        if starts_multiline_import(t) {
+            let (opens, closes) = import_delim_counts(t);
+            if opens > closes {
+                import_depth = opens - closes;
+                import_lines_skipped = 1;
+            }
+            continue;
+        }
+        if is_trivial_line(t) || is_bare_identifier_line(t) {
             continue;
         }
         let mut line_h: u64 = 0xcbf29ce484222325;
@@ -159,7 +187,61 @@ pub(in crate::state) fn build_fingerprint(filename: String, content: &str) -> Fi
         }
     }
 
-    FileFingerprint { filename, windows }
+    FileFingerprint {
+        filename,
+        is_test,
+        windows,
+    }
+}
+
+fn starts_multiline_import(t: &str) -> bool {
+    t.starts_with("import ")
+        || t.starts_with("import(")
+        || t.starts_with("export {")
+        || t.starts_with("export type {")
+        || t.starts_with("from ")
+        || t.starts_with("use ")
+        || t.starts_with("pub use ")
+        || t.starts_with("pub(crate) use ")
+        || t.starts_with("pub(super) use ")
+}
+
+fn import_delim_counts(t: &str) -> (usize, usize) {
+    let mut opens = 0usize;
+    let mut closes = 0usize;
+    for b in t.bytes() {
+        match b {
+            b'{' | b'(' => opens += 1,
+            b'}' | b')' => closes += 1,
+            _ => {}
+        }
+    }
+    (opens, closes)
+}
+
+fn is_top_level_code_start(t: &str) -> bool {
+    t.starts_with("fn ")
+        || t.starts_with("pub fn ")
+        || t.starts_with("function ")
+        || t.starts_with("export function ")
+        || t.starts_with("class ")
+        || t.starts_with("struct ")
+        || t.starts_with("impl ")
+        || t.starts_with("def ")
+}
+
+/// Skips bare identifier lines (e.g. `foo,` in destructuring / prop-forwarding lists)
+/// while preserving typed interface/struct fields (`foo: Bar,`).
+fn is_bare_identifier_line(t: &str) -> bool {
+    let trimmed = t.strip_suffix(',').unwrap_or(t);
+    let mut bytes = trimmed.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_' || first == b'$') {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
 }
 
 fn is_trivial_line(t: &str) -> bool {
@@ -209,7 +291,12 @@ fn compare_fingerprints(a: &FileFingerprint, b: &FileFingerprint) -> Option<(u32
     }
     matches.sort_unstable();
     let shared_lines = (WINDOW_LINES as u32) + matches.len().saturating_sub(1) as u32;
-    if shared_lines < MIN_SHARED_LINES {
+    let min_required = if a.is_test && b.is_test {
+        MIN_SHARED_TEST_LINES
+    } else {
+        MIN_SHARED_LINES
+    };
+    if shared_lines < min_required {
         return None;
     }
     let (line_a, line_b) = matches[0];
@@ -274,8 +361,8 @@ mod tests {
             format!("// header a\nuse std::io;\n\n{shared}\nfn only_a() {{ println!(\"a\"); }}\n");
         let file_b = format!("// header b\nfn only_b() {{ println!(\"b\"); }}\n\n{shared}");
 
-        let fp_a = build_fingerprint("parser.rs".into(), &file_a);
-        let fp_b = build_fingerprint("parser_v2.rs".into(), &file_b);
+        let fp_a = build_fingerprint("parser.rs".into(), false, &file_a);
+        let fp_b = build_fingerprint("parser_v2.rs".into(), false, &file_b);
 
         let mut idx = CloneIndex::default();
         let (links_a, _) = idx.upsert_and_match("/repo", "/repo/src/parser.rs", fp_a);
@@ -295,10 +382,58 @@ mod tests {
         let a = "use std::fmt;\nfn alpha() {\n    let x = 100;\n    println!(\"{x}\");\n}\n";
         let b = "use std::fmt;\nfn beta() {\n    let y = 200;\n    println!(\"{y}\");\n}\n";
         let mut idx = CloneIndex::default();
-        idx.upsert_and_match("/repo", "/repo/a.rs", build_fingerprint("a.rs".into(), a));
-        let (links, _) =
-            idx.upsert_and_match("/repo", "/repo/b.rs", build_fingerprint("b.rs".into(), b));
+        idx.upsert_and_match(
+            "/repo",
+            "/repo/a.rs",
+            build_fingerprint("a.rs".into(), false, a),
+        );
+        let (links, _) = idx.upsert_and_match(
+            "/repo",
+            "/repo/b.rs",
+            build_fingerprint("b.rs".into(), false, b),
+        );
         assert!(links.is_empty());
         assert!(!are_filename_stem_twins("mod.rs", "lib.rs"));
+    }
+
+    #[test]
+    fn skips_multiline_imports_and_bare_destructuring_lists() {
+        let imports = concat!(
+            "import {\n",
+            "  AlphaHandler,\n",
+            "  BetaHandler,\n",
+            "  GammaHandler,\n",
+            "  DeltaHandler,\n",
+            "  EpsilonHandler,\n",
+            "  ZetaHandler,\n",
+            "  EtaHandler,\n",
+            "  ThetaHandler,\n",
+            "  IotaHandler,\n",
+            "  KappaHandler,\n",
+            "} from './shared';\n",
+            "const {\n",
+            "  propAlpha,\n",
+            "  propBeta,\n",
+            "  propGamma,\n",
+            "  propDelta,\n",
+            "  propEpsilon,\n",
+            "  propZeta,\n",
+            "  propEta,\n",
+            "  propTheta,\n",
+            "  propIota,\n",
+            "} = props;\n",
+        );
+        let mut idx = CloneIndex::default();
+        idx.upsert_and_match(
+            "/repo",
+            "/repo/a.ts",
+            build_fingerprint("a.ts".into(), false, imports),
+        );
+        let (links, _) = idx.upsert_and_match(
+            "/repo",
+            "/repo/b.ts",
+            build_fingerprint("b.ts".into(), false, imports),
+        );
+        assert!(links.is_empty());
     }
 }

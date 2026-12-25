@@ -14,8 +14,10 @@ use tokio::sync::Mutex;
 
 use crate::config::home_dir;
 use crate::noise::is_hard_noise_path;
-use crate::security::{MAX_SOCKET_LINE_BYTES, read_line_capped};
-use crate::state::{AppState, FilePulseInput, default_agent_info, now_ms};
+use crate::security::{CappedLine, MAX_SOCKET_LINE_BYTES, read_line_or_overflow_prefix};
+use crate::state::{
+    AppState, FilePulseInput, default_agent_info, merge_subagents_with_ttl, now_ms,
+};
 
 use self::procfs::resolve_socket_client_pid;
 use self::protocol::{
@@ -69,10 +71,14 @@ pub fn spawn_pitui_tap(state: Arc<AppState>) {
     });
 }
 
+const MAX_PENDING_TOOLS: usize = 32;
+const PENDING_TOOL_TTL: Duration = Duration::from_secs(300);
+
 struct PendingTool {
     tool_name: String,
     action: PulseAction,
     path: Option<String>,
+    started_at: Instant,
 }
 
 struct StatusPatch<'a> {
@@ -83,8 +89,20 @@ struct StatusPatch<'a> {
     blocked_reason: Option<String>,
     active_tool: Option<String>,
     active_path: Option<String>,
+    clear_active_tool: bool,
+    clear_output_tail: bool,
     clear_exit_code: bool,
     ts: u64,
+}
+
+fn extract_json_str_field(raw: &str, key: &str) -> Option<String> {
+    let key_pat = format!("\"{key}\"");
+    let pos = raw.find(&key_pat)?;
+    let rest = raw[pos + key_pat.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
 }
 
 async fn run_single_tap(sock_path: PathBuf, state: Arc<AppState>) {
@@ -123,9 +141,66 @@ async fn run_single_tap(sock_path: PathBuf, state: Arc<AppState>) {
     let mut fallback_call_seq: u64 = 0;
     let home = home_dir();
 
-    while let Ok(Some(line)) =
-        read_line_capped(&mut reader, &mut line_buf, MAX_SOCKET_LINE_BYTES).await
+    while let Ok(Some(capped)) =
+        read_line_or_overflow_prefix(&mut reader, &mut line_buf, MAX_SOCKET_LINE_BYTES, 4096).await
     {
+        let line = match capped {
+            CappedLine::Complete(s) => s,
+            CappedLine::OverflowPrefix(prefix) => {
+                // Rescue oversized `tool_execution_end` frames (>256 KB) so `pending_tools` never leaks!
+                if prefix.contains("\"tool_execution_end\"") {
+                    let call_id = extract_json_str_field(&prefix, "toolCallId");
+                    let removed = call_id
+                        .as_deref()
+                        .and_then(|cid| pending_tools.remove(cid))
+                        .or_else(|| {
+                            pending_tools
+                                .keys()
+                                .next()
+                                .cloned()
+                                .and_then(|k| pending_tools.remove(&k))
+                        });
+                    let (aid, _) = if let Some((ref cid, ref clbl, _)) = cached_identity {
+                        (cid.clone(), clbl.clone())
+                    } else {
+                        state
+                            .resolve_agent_identity(
+                                &sock_stem,
+                                client_fg_pid,
+                                session_id.as_deref(),
+                                &harness,
+                            )
+                            .await
+                    };
+                    if let Some(p_tool) = removed {
+                        if matches!(p_tool.action, PulseAction::BashOk | PulseAction::BashError) {
+                            if let Some(repo_root) = state.agent_repo_root(&aid).await {
+                                state.trigger_git_refresh_root(PathBuf::from(repo_root));
+                            }
+                        } else if let Some(ref p) = p_tool.path
+                            && p_tool.action.is_mutation()
+                        {
+                            state.refresh_file_metrics(p).await;
+                        }
+                    }
+                    let next_tool = pending_tools.values().next().map(|p| p.tool_name.clone());
+                    let next_path = pending_tools.values().next().and_then(|p| p.path.clone());
+                    let ts = now_ms();
+                    state
+                        .mutate_agent_if_present(&aid, |info| {
+                            info.active_tool = next_tool.clone();
+                            info.active_path = next_path.clone();
+                            if info.active_tool.is_none() {
+                                info.active_since_ms = None;
+                            }
+                            info.updated_at_ms = ts;
+                            true
+                        })
+                        .await;
+                }
+                continue;
+            }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -178,6 +253,7 @@ async fn run_single_tap(sock_path: PathBuf, state: Arc<AppState>) {
         let ts = now_ms();
         match frame_type {
             "agent_start" | "turn_start" => {
+                pending_tools.clear();
                 apply_status(
                     &state,
                     StatusPatch {
@@ -188,6 +264,8 @@ async fn run_single_tap(sock_path: PathBuf, state: Arc<AppState>) {
                         blocked_reason: None,
                         active_tool: None,
                         active_path: None,
+                        clear_active_tool: true,
+                        clear_output_tail: true,
                         clear_exit_code: false,
                         ts,
                     },
@@ -206,6 +284,8 @@ async fn run_single_tap(sock_path: PathBuf, state: Arc<AppState>) {
                         blocked_reason: None,
                         active_tool: None,
                         active_path: None,
+                        clear_active_tool: true,
+                        clear_output_tail: false,
                         clear_exit_code: true,
                         ts,
                     },
@@ -223,6 +303,8 @@ async fn run_single_tap(sock_path: PathBuf, state: Arc<AppState>) {
                         blocked_reason: None,
                         active_tool: None,
                         active_path: None,
+                        clear_active_tool: false,
+                        clear_output_tail: false,
                         clear_exit_code: false,
                         ts,
                     },
@@ -247,6 +329,8 @@ async fn run_single_tap(sock_path: PathBuf, state: Arc<AppState>) {
                         blocked_reason: Some(reason),
                         active_tool: None,
                         active_path: None,
+                        clear_active_tool: false,
+                        clear_output_tail: false,
                         clear_exit_code: false,
                         ts,
                     },
@@ -271,7 +355,7 @@ async fn run_single_tap(sock_path: PathBuf, state: Arc<AppState>) {
                     .to_string();
                 let args = payload.get("args").or_else(|| payload.get("input"));
                 let base_dir = state.agent_repo_root(&agent_id).await;
-                let (action, path, line_start, line_end) =
+                let (mut action, path, line_start, line_end) =
                     classify_tool(&tool_name, args, false, base_dir.as_deref(), &home, |p| {
                         Path::new(p).exists()
                     });
@@ -286,12 +370,31 @@ async fn run_single_tap(sock_path: PathBuf, state: Arc<AppState>) {
                         .ok()
                         .map(|v| v.to_string_lossy().into_owned())
                 });
+                let tool_lower = tool_name.to_ascii_lowercase();
+                if (tool_lower.contains("write") || tool_lower.contains("create"))
+                    && action == PulseAction::Edit
+                    && let Some(ref p) = clean_path
+                {
+                    action = state.classify_write_action(p).await;
+                }
+                let now_inst = Instant::now();
+                pending_tools
+                    .retain(|_, p| now_inst.duration_since(p.started_at) < PENDING_TOOL_TTL);
+                if pending_tools.len() >= MAX_PENDING_TOOLS
+                    && let Some(oldest_k) = pending_tools
+                        .iter()
+                        .min_by_key(|(_, p)| p.started_at)
+                        .map(|(k, _)| k.clone())
+                {
+                    pending_tools.remove(&oldest_k);
+                }
                 pending_tools.insert(
                     call_id,
                     PendingTool {
                         tool_name: tool_name.clone(),
                         action,
                         path: clean_path.clone(),
+                        started_at: now_inst,
                     },
                 );
                 apply_status(
@@ -304,6 +407,8 @@ async fn run_single_tap(sock_path: PathBuf, state: Arc<AppState>) {
                         blocked_reason: None,
                         active_tool: Some(tool_name.clone()),
                         active_path: clean_path.clone(),
+                        clear_active_tool: false,
+                        clear_output_tail: false,
                         clear_exit_code: false,
                         ts,
                     },
@@ -340,7 +445,7 @@ async fn run_single_tap(sock_path: PathBuf, state: Arc<AppState>) {
                 if let Some(subs) = extract_subagents_snapshot(&payload, ts) {
                     state
                         .mutate_agent_if_present(&agent_id, |info| {
-                            info.subagents = subs.clone();
+                            info.subagents = merge_subagents_with_ttl(&info.subagents, subs, ts);
                             info.updated_at_ms = ts;
                             true
                         })
@@ -468,20 +573,29 @@ async fn apply_status(state: &Arc<AppState>, p: StatusPatch<'_>) {
                     info.last_exit_code = None;
                     info.bash_error_streak = 0;
                 }
+                if p.clear_output_tail {
+                    info.output_tail = None;
+                }
                 if p.status == AgentStatus::Blocked {
                     info.blocked_reason = p.blocked_reason.clone();
                 } else {
                     info.blocked_reason = None;
-                    if matches!(p.status, AgentStatus::Done | AgentStatus::Idle) {
+                    if p.clear_active_tool
+                        || matches!(p.status, AgentStatus::Done | AgentStatus::Idle)
+                    {
                         info.active_tool = None;
                         info.active_path = None;
                         info.active_since_ms = None;
                     }
                 }
                 if p.active_tool.is_some() {
+                    let tool_or_path_changed =
+                        info.active_tool != p.active_tool || info.active_path != p.active_path;
                     info.active_tool = p.active_tool.clone();
                     info.active_path = p.active_path.clone();
-                    info.active_since_ms = Some(p.ts);
+                    if tool_or_path_changed || info.active_since_ms.is_none() {
+                        info.active_since_ms = Some(p.ts);
+                    }
                 } else if p.active_path.is_some() {
                     info.active_path = p.active_path.clone();
                 }

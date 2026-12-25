@@ -7,6 +7,7 @@ use std::path::Path;
 
 use pulse_protocol::{FileNode, FileSignals, LineTouch, PulseAction, StreamEvent, TimelineEvent};
 
+use crate::git::{find_git_root, is_path_tracked_in_git};
 use crate::noise::{
     is_baseline_skipped_path, is_clone_eligible_path, is_fs_only_noise_path, is_hard_noise_path,
 };
@@ -24,8 +25,11 @@ const THRASH_WINDOW_MS: u64 = 180_000;
 const CONTENTION_WINDOW_MS: u64 = 300_000;
 const AGENT_FOLDER_WINDOW_MS: u64 = 600_000;
 const DELETED_FILE_TTL_MS: u64 = 5 * 60 * 1000;
+const RETIRED_DELETED_FILE_TTL_MS: u64 = 15 * 60 * 1000;
 const CLONE_READ_CAP_BYTES: u64 = 128 * 1024;
 const DEDUP_WINDOW_MS: u64 = 1200;
+const BACK_ATTR_WINDOW_MS: u64 = 500;
+const BULK_OSC_GRACE_MS: u64 = 5_000;
 const BULK_WINDOW_MS: u64 = 500;
 pub const BULK_THRESHOLD: usize = 10;
 
@@ -42,6 +46,47 @@ pub struct FilePulseInput<'a> {
 }
 
 impl AppState {
+    /// Disambiguates a `write`/`create` hook when the target file already exists on disk
+    /// (because fast parallel tool writes often land before `tool_execution_start` is processed).
+    /// Returns `Create` for genuinely new/untracked files and `Edit` for tracked overwrites.
+    pub async fn classify_write_action(&self, raw_path: &str) -> PulseAction {
+        let Ok(valid) = self.jail.validate(raw_path, true) else {
+            return PulseAction::Edit;
+        };
+        if !valid.exists() {
+            return PulseAction::Create;
+        }
+        let path_str = valid.to_string_lossy().into_owned();
+        {
+            let inner = self.inner.read().await;
+            if let Some(node) = inner.files.get(&path_str) {
+                if node.baseline_line_count.is_some_and(|b| b > 0) {
+                    return PulseAction::Edit;
+                }
+                if node.baseline_line_count == Some(0) || node.last_action == PulseAction::Create {
+                    return PulseAction::Create;
+                }
+            }
+            if inner
+                .untracked_paths
+                .values()
+                .any(|set| set.contains(&path_str))
+            {
+                return PulseAction::Create;
+            }
+        }
+        if let Some(root) = find_git_root(&valid)
+            && let Ok(rel) = valid.strip_prefix(&root)
+        {
+            let rel_s = rel.to_string_lossy().into_owned();
+            if is_path_tracked_in_git(&root, &rel_s).await {
+                return PulseAction::Edit;
+            }
+            return PulseAction::Create;
+        }
+        PulseAction::Edit
+    }
+
     pub async fn record_file_pulse(&self, input: FilePulseInput<'_>) {
         let FilePulseInput {
             raw_path,
@@ -68,6 +113,19 @@ impl AppState {
         let path_str = valid.to_string_lossy().into_owned();
         let ts = now_ms();
 
+        // Stamp mutation hook dedup BEFORE async disk probes so concurrent FS events don't slip
+        // through the probe window — and never suppress FS mutations after a Read/Search hook!
+        let back_attributed = if from_hook && action.is_mutation() {
+            let mut inner = self.inner.write().await;
+            inner.last_hook_ms.insert(path_str.clone(), ts);
+            inner
+                .last_fs_mutation_ms
+                .get(&path_str)
+                .is_some_and(|last_fs| ts.saturating_sub(*last_fs) <= BACK_ATTR_WINDOW_MS)
+        } else {
+            false
+        };
+
         if !from_hook {
             let inner = self.inner.read().await;
             if let Some(last) = inner.last_hook_ms.get(&path_str)
@@ -75,16 +133,20 @@ impl AppState {
             {
                 return;
             }
-            // Never fabricate brand-new DEL orbs for untracked/unknown FS deletions
+            // Never fabricate brand-new DEL orbs for untracked/unknown FS deletions;
+            // still trigger git refresh so tracked `git rm` / `rm` deletions surface via `D` status.
             if action == PulseAction::Delete
                 && !inner.files.contains_key(&path_str)
                 && !inner.dirty_paths.values().any(|s| s.contains(&path_str))
             {
+                drop(inner);
+                self.trigger_git_refresh(&valid);
                 return;
             }
         }
 
-        // Normalize atomic-rename `Create` on already-tracked files (non-zero baseline -> Edit)
+        // Normalize atomic-rename `Create` on already-tracked files (non-zero baseline -> Edit),
+        // unless a `Create` hook is back-attributing an FS `RenameMode::To` Edit within 500ms.
         let (is_existing_tracked, has_existing_baseline) = {
             let inner = self.inner.read().await;
             let tracked = inner
@@ -94,8 +156,15 @@ impl AppState {
             let has_bl = inner.baselines.contains(&path_str);
             (tracked, has_bl)
         };
-        if action == PulseAction::Create && is_existing_tracked {
+        if action == PulseAction::Create && is_existing_tracked && !back_attributed {
             action = PulseAction::Edit;
+        }
+        if back_attributed && action == PulseAction::Create {
+            self.inner
+                .write()
+                .await
+                .baselines
+                .reset_session_empty(&path_str, ts);
         }
 
         if action.is_mutation()
@@ -145,18 +214,31 @@ impl AppState {
         } else {
             None
         };
-        let (fs_deleted, line_count, fingerprint, content_probe) =
-            metrics::probe_file_on_disk(metrics::DiskProbeInput {
-                valid_probe: valid.clone(),
-                fname_probe: filename.clone(),
-                rel_probe: rel_path.clone(),
-                action,
-                redacted,
-                from_hook,
-                want_fp,
-                session_baseline_str,
-            })
-            .await;
+        let metrics::DiskProbeResult {
+            missing: fs_deleted,
+            is_binary,
+            line_count,
+            fingerprint,
+            content_probe,
+        } = metrics::probe_file_on_disk(metrics::DiskProbeInput {
+            valid_probe: valid.clone(),
+            fname_probe: filename.clone(),
+            rel_probe: rel_path.clone(),
+            action,
+            redacted,
+            from_hook,
+            want_fp,
+            session_baseline_str,
+        })
+        .await;
+
+        // Drop untracked Layer-3 FS binary blobs (e.g. extensionless PNG dumps) without extra I/O
+        if !from_hook && is_binary && !redacted {
+            let tracked = self.inner.read().await.files.contains_key(&path_str);
+            if !tracked {
+                return;
+            }
+        }
 
         // Normalize Layer-3 FS Delete after atomic rename/recreate when file is live on disk.
         if !from_hook && action == PulseAction::Delete && !fs_deleted {
@@ -178,8 +260,8 @@ impl AppState {
 
         let (file_node, event, bulk_event, suppress_individual, agent_changed, healed_peers) = {
             let mut inner = self.inner.write().await;
-            if from_hook {
-                inner.last_hook_ms.insert(path_str.clone(), ts);
+            if !from_hook && action.is_mutation() {
+                inner.last_fs_mutation_ms.insert(path_str.clone(), ts);
             }
             if let Some(repo) = inner.repos.get_mut(&repo_root) {
                 repo.last_activity_ms = ts;
@@ -243,16 +325,40 @@ impl AppState {
                     action,
                     agent_id.as_deref(),
                     ts,
+                    back_attributed,
                 );
+
+                // Guard against pre-write `O_TRUNC` 0-line probe races on `from_hook` edits:
+                // keep the existing `line_count` until `tool_execution_end` (`refresh_file_metrics`)
+                // reconciles the written bytes (including genuine 0-line truncations).
+                let existing_lc = inner.files.get(&path_str).and_then(|n| n.line_count);
+                let mid_trunc_race = from_hook
+                    && action == PulseAction::Edit
+                    && !deleted
+                    && line_count == Some(0)
+                    && existing_lc.is_some_and(|lc| lc > 0);
+                let effective_line_count = if mid_trunc_race {
+                    existing_lc
+                } else {
+                    line_count
+                };
 
                 let bash_streak = agent_id
                     .as_deref()
                     .and_then(|aid| inner.agents.get(aid))
                     .map_or(0, |a| a.bash_error_streak);
-                let oscillating = content_probe.as_ref().is_some_and(|p| {
-                    let hist = inner.content_hashes.entry(path_str.clone()).or_default();
-                    record_oscillation(hist, p.norm_hash, ts)
-                });
+                let in_bulk_grace = inner
+                    .bulk_grace_until_ms
+                    .get(&repo_root)
+                    .is_some_and(|until| ts <= *until);
+                let oscillating = if in_bulk_grace || mid_trunc_race {
+                    false
+                } else {
+                    content_probe.as_ref().is_some_and(|p| {
+                        let hist = inner.content_hashes.entry(path_str.clone()).or_default();
+                        record_oscillation(hist, p.norm_hash, ts)
+                    })
+                };
                 let mut thrash_score = compute_thrash_score(
                     recent_muts,
                     inner
@@ -267,7 +373,7 @@ impl AppState {
                     thrash_score = thrash_score.max(75);
                 }
 
-                let clones = metrics::apply_clone_fingerprint(
+                let (clones, clone_peers) = metrics::apply_clone_fingerprint(
                     &mut inner,
                     &repo_root,
                     &path_str,
@@ -284,7 +390,7 @@ impl AppState {
                         if action == PulseAction::Create {
                             Some(0)
                         } else {
-                            line_count
+                            effective_line_count
                         }
                     });
 
@@ -296,19 +402,23 @@ impl AppState {
                         content_probe.as_ref(),
                         ts,
                     );
-                let effective_base_lc = inner
-                    .files
-                    .get(&path_str)
-                    .and_then(|n| n.baseline_line_count)
-                    .or(baseline_lc);
+                let effective_base_lc = if back_attributed && action == PulseAction::Create {
+                    Some(0)
+                } else {
+                    inner
+                        .files
+                        .get(&path_str)
+                        .and_then(|n| n.baseline_line_count)
+                        .or(baseline_lc)
+                };
                 let computed_signals = if deleted {
                     Some(FileSignals::default())
-                } else if action.is_mutation() {
+                } else if action.is_mutation() && !mid_trunc_race {
                     Some(build_file_signals(
                         content_probe.as_ref(),
                         oscillating,
                         effective_base_lc,
-                        line_count,
+                        effective_line_count,
                         other_repo_lines_added,
                         other_repo_test_asserts_gained,
                     ))
@@ -320,7 +430,8 @@ impl AppState {
                     .files
                     .entry(path_str.clone())
                     .and_modify(|n| {
-                        let preserve_create = n.last_action == PulseAction::Create
+                        let preserve_create = !oscillating
+                            && n.last_action == PulseAction::Create
                             && action == PulseAction::Edit
                             && (n.git_status.as_deref() == Some("??")
                                 || ts.saturating_sub(n.first_seen_ms) < 15_000);
@@ -346,10 +457,12 @@ impl AppState {
                         if line_start.is_some() {
                             n.last_line = line_start;
                         }
-                        if line_count.is_some() || deleted {
-                            n.line_count = line_count;
+                        if effective_line_count.is_some() || deleted {
+                            n.line_count = effective_line_count;
                         }
-                        if n.baseline_line_count.is_none() {
+                        if back_attributed && action == PulseAction::Create {
+                            n.baseline_line_count = Some(0);
+                        } else if n.baseline_line_count.is_none() {
                             n.baseline_line_count = baseline_lc;
                         }
                         n.recent_mutations_3m = recent_muts;
@@ -384,7 +497,7 @@ impl AppState {
                         last_mutated_ms: if action.is_mutation() { Some(ts) } else { None },
                         touch_count: 1,
                         last_line: line_start,
-                        line_count,
+                        line_count: effective_line_count,
                         baseline_line_count: baseline_lc,
                         recent_mutations_3m: recent_muts,
                         thrash_score,
@@ -413,15 +526,25 @@ impl AppState {
                 }
                 inner.timeline.push_back(ev.clone());
 
-                let healed_peers = if action.is_mutation() && !deleted {
-                    let healed = recompute_repo_gut_signals(&mut inner, &repo_root);
-                    if healed.is_empty() {
-                        None
-                    } else {
-                        inner.repos.get(&repo_root).cloned().map(|r| (r, healed))
+                let mut peer_updates = clone_peers;
+                if action.is_mutation() && !deleted {
+                    for healed in recompute_repo_gut_signals(&mut inner, &repo_root) {
+                        if let Some(slot) = peer_updates.iter_mut().find(|u| u.path == healed.path)
+                        {
+                            *slot = healed;
+                        } else {
+                            peer_updates.push(healed);
+                        }
                     }
-                } else {
+                }
+                let healed_peers = if peer_updates.is_empty() {
                     None
+                } else {
+                    inner
+                        .repos
+                        .get(&repo_root)
+                        .cloned()
+                        .map(|r| (r, peer_updates))
                 };
 
                 (
@@ -518,6 +641,18 @@ impl AppState {
             .collect();
         let repo_name = {
             let mut inner = self.inner.write().await;
+            inner
+                .bulk_grace_until_ms
+                .insert(root_str.clone(), ts.saturating_add(BULK_OSC_GRACE_MS));
+            let repo_paths: Vec<String> = inner
+                .files
+                .values()
+                .filter(|f| f.repo_root == root_str)
+                .map(|f| f.path.clone())
+                .collect();
+            for p in repo_paths {
+                inner.content_hashes.remove(&p);
+            }
             if let Some(repo) = inner.repos.get_mut(&root_str) {
                 repo.last_activity_ms = ts;
                 repo.name.clone()

@@ -1,10 +1,18 @@
-use pulse_protocol::{FileNode, PulseAction, StreamEvent};
+use pulse_protocol::{AgentInfo, AgentStatus, FileNode, FileSignals, PulseAction, StreamEvent};
 
-use crate::security::count_safe_file_lines;
+use crate::noise::is_clone_eligible_path;
+use crate::security::is_secret_path;
 
-use super::super::signals::compute_uncompensated_gut_pct;
+use super::super::agents::SUBAGENT_DONE_TTL_MS;
+
+use super::super::signals::{
+    build_file_signals, compute_uncompensated_gut_pct, record_oscillation,
+};
 use super::super::{AppState, InnerState, now_ms};
-use super::{AGENT_FOLDER_WINDOW_MS, CONTENTION_WINDOW_MS, DELETED_FILE_TTL_MS};
+use super::{
+    AGENT_FOLDER_WINDOW_MS, CONTENTION_WINDOW_MS, DELETED_FILE_TTL_MS, RETIRED_DELETED_FILE_TTL_MS,
+    metrics,
+};
 
 impl AppState {
     pub async fn reconcile_file_metrics(
@@ -15,62 +23,246 @@ impl AppState {
     ) {
         let maybe_updated = {
             let mut inner = self.inner.write().await;
-            if let Some(node) = inner.files.get_mut(path_str) {
-                let action_stale = !deleted && node.last_action == PulseAction::Delete;
-                let lc_changed = (line_count.is_some() || deleted) && node.line_count != line_count;
-                if lc_changed || node.deleted != deleted || action_stale {
-                    if line_count.is_some() || deleted {
-                        node.line_count = line_count;
-                    }
-                    node.deleted = deleted;
-                    if action_stale {
-                        node.last_action = PulseAction::Edit;
-                    }
-                    let node_clone = node.clone();
-                    let repo = inner.repos.get(&node_clone.repo_root).cloned();
-                    repo.map(|r| (node_clone, r))
+            let meta = inner
+                .files
+                .get(path_str)
+                .map(|n| (n.repo_root.clone(), n.baseline_line_count, n.line_count));
+            if let Some((repo_root, base_lc, old_lc)) = meta {
+                let effective_lc = if line_count.is_some() || deleted {
+                    line_count
                 } else {
+                    old_lc
+                };
+                let new_gut = if deleted {
+                    0
+                } else {
+                    let other_added = metrics::other_repo_lines_added(&inner, &repo_root, path_str);
+                    compute_uncompensated_gut_pct(base_lc, effective_lc, other_added)
+                };
+                let mut updated = Vec::new();
+                let mut grew = false;
+                if let Some(node) = inner.files.get_mut(path_str) {
+                    let action_stale = !deleted && node.last_action == PulseAction::Delete;
+                    let lc_changed =
+                        (line_count.is_some() || deleted) && node.line_count != line_count;
+                    let gut_changed = node.signals.gutted_pct != new_gut;
+                    let clear_deleted =
+                        deleted && (!node.signals.is_empty() || !node.clones.is_empty());
+                    if lc_changed
+                        || node.deleted != deleted
+                        || action_stale
+                        || gut_changed
+                        || clear_deleted
+                    {
+                        if let (Some(o), Some(n)) = (old_lc, effective_lc)
+                            && n > o
+                        {
+                            grew = true;
+                        }
+                        if line_count.is_some() || deleted {
+                            node.line_count = line_count;
+                        }
+                        node.deleted = deleted;
+                        if action_stale {
+                            node.last_action = PulseAction::Edit;
+                        }
+                        if deleted {
+                            node.signals = FileSignals::default();
+                            node.clones.clear();
+                        } else {
+                            node.signals.gutted_pct = new_gut;
+                        }
+                        updated.push(node.clone());
+                    }
+                }
+                if grew {
+                    for healed in recompute_repo_gut_signals(&mut inner, &repo_root) {
+                        if let Some(slot) = updated.iter_mut().find(|u| u.path == healed.path) {
+                            *slot = healed;
+                        } else {
+                            updated.push(healed);
+                        }
+                    }
+                }
+                if updated.is_empty() {
                     None
+                } else {
+                    inner.repos.get(&repo_root).cloned().map(|r| (updated, r))
                 }
             } else {
                 None
             }
         };
-        if let Some((node, repo)) = maybe_updated {
+        if let Some((files, repo)) = maybe_updated {
             let seq = self.next_seq();
-            self.emit(StreamEvent::GitStats {
-                seq,
-                repo,
-                files: vec![node],
-            });
+            self.emit(StreamEvent::GitStats { seq, repo, files });
         }
     }
 
+    /// Full post-write reconciliation triggered on `tool_execution_end`: re-probes disk contents
+    /// so content signals (stubs, escapes, secrets, test sabotage, GUT) and clone fingerprints
+    /// reflect the written bytes rather than pre-edit bytes from `tool_execution_start`.
     pub async fn refresh_file_metrics(&self, raw_path: &str) {
         let Ok(valid) = self.jail.validate(raw_path, true) else {
             return;
         };
         let path_str = valid.to_string_lossy().into_owned();
-        let valid_c = valid.clone();
-        let (deleted, line_count) = tokio::task::spawn_blocking(move || {
-            let missing = !valid_c.exists();
-            let lc = if missing {
-                None
-            } else {
-                count_safe_file_lines(&valid_c)
-            };
-            (missing, lc)
-        })
-        .await
-        .unwrap_or((false, None));
+        let redacted = is_secret_path(&valid);
+        let meta = {
+            let inner = self.inner.read().await;
+            inner.files.get(&path_str).map(|n| {
+                (
+                    n.repo_root.clone(),
+                    n.rel_path.clone(),
+                    n.filename.clone(),
+                    n.last_action,
+                    inner
+                        .baselines
+                        .get(&path_str)
+                        .and_then(|b| b.session_content.clone()),
+                )
+            })
+        };
+        let Some((repo_root, rel_path, filename, last_action, session_baseline_str)) = meta else {
+            self.trigger_git_refresh(&valid);
+            return;
+        };
 
+        let ts = now_ms();
         {
             let mut inner = self.inner.write().await;
-            inner.last_hook_ms.insert(path_str.clone(), now_ms());
+            inner.last_hook_ms.insert(path_str.clone(), ts);
         }
-        self.reconcile_file_metrics(&path_str, deleted, line_count)
-            .await;
-        self.trigger_git_refresh(&valid);
+
+        let want_fp = !redacted && is_clone_eligible_path(&valid);
+        let metrics::DiskProbeResult {
+            missing: deleted,
+            line_count,
+            fingerprint,
+            content_probe,
+            ..
+        } = metrics::probe_file_on_disk(metrics::DiskProbeInput {
+            valid_probe: valid.clone(),
+            fname_probe: filename,
+            rel_probe: rel_path,
+            action: if last_action == PulseAction::Delete {
+                PulseAction::Edit
+            } else {
+                last_action
+            },
+            redacted,
+            from_hook: false,
+            want_fp,
+            session_baseline_str,
+        })
+        .await;
+
+        let maybe_updated = {
+            let mut inner = self.inner.write().await;
+            let in_bulk_grace = inner
+                .bulk_grace_until_ms
+                .get(&repo_root)
+                .is_some_and(|until| ts <= *until);
+            let oscillating = if deleted || in_bulk_grace {
+                false
+            } else {
+                content_probe.as_ref().is_some_and(|p| {
+                    let hist = inner.content_hashes.entry(path_str.clone()).or_default();
+                    record_oscillation(hist, p.norm_hash, ts)
+                })
+            };
+            let (clones, clone_peers) = metrics::apply_clone_fingerprint(
+                &mut inner,
+                &repo_root,
+                &path_str,
+                deleted,
+                fingerprint,
+            );
+            let (other_added, other_asserts) = metrics::compute_repo_compensation(
+                &mut inner,
+                &repo_root,
+                &path_str,
+                content_probe.as_ref(),
+                ts,
+            );
+            let base_lc = inner
+                .files
+                .get(&path_str)
+                .and_then(|n| n.baseline_line_count);
+            let new_signals = if deleted {
+                FileSignals::default()
+            } else {
+                build_file_signals(
+                    content_probe.as_ref(),
+                    oscillating,
+                    base_lc,
+                    line_count,
+                    other_added,
+                    other_asserts,
+                )
+            };
+
+            let mut updated = clone_peers;
+            if let Some(node) = inner.files.get_mut(&path_str) {
+                let action_stale = !deleted && node.last_action == PulseAction::Delete;
+                let lc_changed = (line_count.is_some() || deleted) && node.line_count != line_count;
+                let sig_changed = node.signals != new_signals;
+                let clones_changed = clones.as_ref().is_some_and(|c| *c != node.clones)
+                    || (deleted && !node.clones.is_empty());
+                if lc_changed
+                    || node.deleted != deleted
+                    || node.redacted != redacted
+                    || action_stale
+                    || sig_changed
+                    || clones_changed
+                {
+                    if line_count.is_some() || deleted {
+                        node.line_count = line_count;
+                    }
+                    node.deleted = deleted;
+                    node.redacted = redacted;
+                    if action_stale || (oscillating && node.last_action == PulseAction::Create) {
+                        node.last_action = PulseAction::Edit;
+                    }
+                    if oscillating {
+                        node.thrash_score = node.thrash_score.max(75);
+                    }
+                    node.signals = new_signals;
+                    if let Some(cl) = clones {
+                        node.clones = cl;
+                    } else if deleted {
+                        node.clones.clear();
+                    }
+                    if let Some(slot) = updated.iter_mut().find(|u| u.path == node.path) {
+                        *slot = node.clone();
+                    } else {
+                        updated.push(node.clone());
+                    }
+                }
+            }
+            if !deleted {
+                for healed in recompute_repo_gut_signals(&mut inner, &repo_root) {
+                    if let Some(slot) = updated.iter_mut().find(|u| u.path == healed.path) {
+                        *slot = healed;
+                    } else {
+                        updated.push(healed);
+                    }
+                }
+            }
+            if updated.is_empty() {
+                None
+            } else {
+                inner.repos.get(&repo_root).cloned().map(|r| (updated, r))
+            }
+        };
+
+        if let Some((files, repo)) = maybe_updated {
+            let seq = self.next_seq();
+            self.emit(StreamEvent::GitStats { seq, repo, files });
+        }
+        if deleted || !redacted {
+            self.trigger_git_refresh(&valid);
+        }
     }
 
     pub async fn prune_cold_files(&self) {
@@ -79,14 +271,20 @@ impl AppState {
             return;
         }
         let now = now_ms();
-        let pruned: Vec<String> = {
+        let (pruned, pruned_agents): (Vec<String>, Vec<AgentInfo>) = {
             let mut inner = self.inner.write().await;
             let expired: Vec<String> = inner
                 .files
                 .iter()
                 .filter(|(_, f)| {
                     let limit = if f.deleted {
-                        DELETED_FILE_TTL_MS.min(ttl_ms)
+                        let removed = f.lines_removed.max(f.baseline_line_count.unwrap_or(0));
+                        let del_ttl = if removed >= 50 {
+                            RETIRED_DELETED_FILE_TTL_MS
+                        } else {
+                            DELETED_FILE_TTL_MS
+                        };
+                        del_ttl.min(ttl_ms)
                     } else {
                         ttl_ms
                     };
@@ -107,6 +305,19 @@ impl AppState {
                 inner.mutating_agents.remove(k);
                 inner.content_hashes.remove(k);
             }
+            let mut updated_agents = Vec::new();
+            for agent in inner.agents.values_mut() {
+                let before = agent.subagents.len();
+                agent.subagents.retain(|s| {
+                    !matches!(s.status, AgentStatus::Done | AgentStatus::Idle)
+                        || now.saturating_sub(s.updated_at_ms) <= SUBAGENT_DONE_TTL_MS
+                });
+                if agent.subagents.len() != before {
+                    let mut wire = agent.clone();
+                    wire.output_tail = None;
+                    updated_agents.push(wire);
+                }
+            }
             inner.test_assert_deltas.retain(|_, m| {
                 m.retain(|_, (_, ts)| now.saturating_sub(*ts) <= CONTENTION_WINDOW_MS);
                 !m.is_empty()
@@ -119,13 +330,21 @@ impl AppState {
                 .last_hook_ms
                 .retain(|_, ts| now.saturating_sub(*ts) <= 60_000);
             inner
+                .last_fs_mutation_ms
+                .retain(|_, ts| now.saturating_sub(*ts) <= 60_000);
+            inner.bulk_grace_until_ms.retain(|_, until| now <= *until);
+            inner
                 .bulk_windows
                 .retain(|_, w| now.saturating_sub(w.window_start_ms) <= 60_000);
-            expired
+            (expired, updated_agents)
         };
         if !pruned.is_empty() {
             let seq = self.next_seq();
             self.emit(StreamEvent::FilesPruned { seq, paths: pruned });
+        }
+        for agent in pruned_agents {
+            let seq = self.next_seq();
+            self.emit(StreamEvent::AgentUpdate { seq, agent });
         }
     }
 }

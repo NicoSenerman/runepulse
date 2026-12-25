@@ -8,16 +8,44 @@ const GUT_MIN_BASELINE_LINES: u32 = 60;
 const GUT_MIN_DROP_LINES: i64 = 50;
 const GUT_MIN_DROP_PCT: u8 = 40;
 
-const HARD_ESCAPES: &[(&str, &str)] = &[
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourceLang {
+    JsTs,
+    Rust,
+    Python,
+    Go,
+    Other,
+}
+
+impl SourceLang {
+    fn from_path(rel_path: &str) -> Self {
+        let ext = rel_path
+            .rsplit('.')
+            .next()
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        match ext.as_str() {
+            "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" | "svelte" | "vue"
+            | "astro" => Self::JsTs,
+            "rs" => Self::Rust,
+            "py" => Self::Python,
+            "go" => Self::Go,
+            _ => Self::Other,
+        }
+    }
+}
+
+const JS_DIRECTIVE_ESCAPES: &[(&str, &str)] = &[
     ("@ts-ignore", "@ts-ignore"),
     ("@ts-nocheck", "@ts-nocheck"),
     ("eslint-disable", "eslint-disable"),
     ("oxlint-disable", "oxlint-disable"),
-    ("# type: ignore", "# type: ignore"),
+];
+
+const RUST_CODE_ESCAPES: &[(&str, &str)] = &[
     ("unsafe {", "unsafe"),
     ("todo!(", "todo!"),
     ("unimplemented!(", "unimplemented!"),
-    ("as any", "as any"),
 ];
 
 const STUB_MARKERS: &[&str] = &[
@@ -32,16 +60,16 @@ const STUB_MARKERS: &[&str] = &[
     "not yet implemented",
 ];
 
-const TEST_SKIP_MARKERS: &[&str] = &[
-    ".skip(",
+const JS_TEST_SKIP_MARKERS: &[&str] = &[
+    "it.skip(",
+    "test.skip(",
+    "describe.skip(",
     "xit(",
     "xdescribe(",
     "xtest(",
-    "#[ignore",
-    "@pytest.mark.skip",
-    "@unittest.skip",
-    "t.skip(",
 ];
+
+const PY_TEST_SKIP_MARKERS: &[&str] = &["@pytest.mark.skip", "@unittest.skip"];
 
 const SECRET_PREFIXES: &[&str] = &[
     "sk-proj-",
@@ -144,24 +172,29 @@ pub fn record_oscillation(history: &mut VecDeque<(u64, u64)>, hash: u64, ts: u64
 pub fn analyze_content(rel_path: &str, current: &str, baseline: Option<&str>) -> ContentProbe {
     let norm_hash = content_norm_hash(current);
     let test_file = is_test_path(rel_path);
-    let is_rust = rel_path.ends_with(".rs");
+    let lang = SourceLang::from_path(rel_path);
     let is_markdown = rel_path.ends_with(".md") || rel_path.ends_with(".mdx");
+    let lower_path = rel_path.to_ascii_lowercase();
+    let is_fixture_or_example = lower_path.contains("/fixtures/")
+        || lower_path.starts_with("fixtures/")
+        || lower_path.contains("/testdata/")
+        || lower_path.starts_with("testdata/");
 
     let cur_stubs = count_stubs(current);
     let base_stubs = baseline.map_or(0, count_stubs);
     let stub_count = cur_stubs.saturating_sub(base_stubs) as u16;
 
-    let (cur_skips, cur_asserts) = scan_test_metrics(current, test_file, is_rust);
+    let (cur_skips, cur_asserts) = scan_test_metrics(current, test_file, lang);
     let (base_skips, base_asserts) =
-        baseline.map_or((0, 0), |b| scan_test_metrics(b, test_file, is_rust));
+        baseline.map_or((0, 0), |b| scan_test_metrics(b, test_file, lang));
     let test_skips_added = cur_skips.saturating_sub(base_skips) as u16;
     let test_assert_delta = cur_asserts as i32 - base_asserts as i32;
 
-    let (escape_delta, escape_tokens) = if test_file || is_markdown {
+    let (escape_delta, escape_tokens) = if test_file || is_markdown || is_fixture_or_example {
         (0, Vec::new())
     } else {
-        let cur_esc = scan_hard_escapes(current, is_rust);
-        let base_esc = baseline.map(|b| scan_hard_escapes(b, is_rust));
+        let cur_esc = scan_hard_escapes(current, lang);
+        let base_esc = baseline.map(|b| scan_hard_escapes(b, lang));
         let mut total = 0u16;
         let mut deltas: Vec<(&'static str, u32)> = Vec::new();
         for (tok, cur_n) in cur_esc {
@@ -286,31 +319,236 @@ fn count_stubs(content: &str) -> u32 {
     hits
 }
 
-fn scan_test_metrics(content: &str, test_file: bool, is_rust: bool) -> (u32, u32) {
-    let mut in_test = test_file;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RustTestScope {
+    Outside,
+    PendingItem,
+    InBracedBlock(usize),
+}
+
+impl RustTestScope {
+    /// Advances the `#[cfg(test)]` scope tracker on a single line using `code_no_strings`
+    /// (strings and comments already stripped so braces/semicolons inside literals don't confuse it).
+    fn advance(&mut self, trimmed: &str, code_no_strings: &str) -> bool {
+        if matches!(*self, Self::Outside) {
+            if trimmed.starts_with("#[cfg(test)]") {
+                *self = Self::PendingItem;
+                let rest = trimmed.trim_start_matches("#[cfg(test)]").trim();
+                if !rest.is_empty() {
+                    let rest_code = strip_code_only(rest, SourceLang::Rust);
+                    self.consume_code(&rest_code);
+                }
+                return true;
+            }
+            return false;
+        }
+        if matches!(*self, Self::PendingItem) && (trimmed.is_empty() || trimmed.starts_with("#[")) {
+            return true;
+        }
+        self.consume_code(code_no_strings);
+        true
+    }
+
+    fn consume_code(&mut self, code: &str) {
+        let mut bracket_depth = 0usize;
+        for ch in code.chars() {
+            match *self {
+                Self::Outside => {}
+                Self::PendingItem => match ch {
+                    '[' => bracket_depth += 1,
+                    ']' => bracket_depth = bracket_depth.saturating_sub(1),
+                    '{' => *self = Self::InBracedBlock(1),
+                    ';' if bracket_depth == 0 => {
+                        *self = Self::Outside;
+                        return;
+                    }
+                    _ => {}
+                },
+                Self::InBracedBlock(ref mut depth) => match ch {
+                    '{' => *depth += 1,
+                    '}' => {
+                        *depth = depth.saturating_sub(1);
+                        if *depth == 0 {
+                            *self = Self::Outside;
+                            return;
+                        }
+                    }
+                    _ => {}
+                },
+            }
+        }
+    }
+}
+
+/// Single-pass left-to-right splitter returning `(code_without_strings_or_comments, comment_text)`,
+/// tracking multi-line `/* ... */` block comments across lines so JSDoc/block comment interiors
+/// are never scanned as executable code.
+/// Safe for Rust lifetimes (`'a`, `'static`) because single quotes only skip single-character
+/// literals (`'x'`, `'\n'`) and never start multi-char strings in Rust.
+fn split_code_and_comment(
+    line: &str,
+    lang: SourceLang,
+    in_block_comment: &mut bool,
+) -> (String, String) {
+    let bytes = line.as_bytes();
+    let mut code = String::with_capacity(line.len());
+    let mut comment = String::new();
+    let mut i = 0usize;
+    let mut in_quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        if *in_block_comment {
+            if let Some(end_rel) = line[i..].find("*/") {
+                let end = i + end_rel + 2;
+                comment.push_str(&line[i..end]);
+                comment.push(' ');
+                *in_block_comment = false;
+                i = end;
+                continue;
+            } else {
+                comment.push_str(&line[i..]);
+                break;
+            }
+        }
+
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+                code.push(' ');
+            }
+            i += 1;
+            continue;
+        }
+
+        // Line & block comments outside string literals
+        if lang == SourceLang::Python && b == b'#' {
+            comment.push_str(&line[i..]);
+            break;
+        }
+        if lang != SourceLang::Python && b == b'/' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'/' {
+                comment.push_str(&line[i..]);
+                break;
+            }
+            if bytes[i + 1] == b'*' {
+                if let Some(end_rel) = line[i + 2..].find("*/") {
+                    let end = i + 2 + end_rel + 2;
+                    comment.push_str(&line[i..end]);
+                    comment.push(' ');
+                    code.push(' ');
+                    i = end;
+                    continue;
+                } else {
+                    comment.push_str(&line[i..]);
+                    *in_block_comment = true;
+                    break;
+                }
+            }
+        }
+
+        // Rust char literals (`'x'`, `'{'`, `'\n'`, `'"'`) — distinguished from lifetimes (`'a`)
+        if lang == SourceLang::Rust && b == b'\'' {
+            if i + 3 < bytes.len() && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'' {
+                code.push(' ');
+                i += 4;
+                continue;
+            }
+            if i + 2 < bytes.len() && bytes[i + 1] != b'\\' && bytes[i + 2] == b'\'' {
+                code.push(' ');
+                i += 3;
+                continue;
+            }
+        }
+
+        let is_str_delim = match lang {
+            SourceLang::Rust => b == b'"',
+            SourceLang::Python => b == b'"' || b == b'\'',
+            _ => b == b'"' || b == b'\'' || b == b'`',
+        };
+        if is_str_delim {
+            in_quote = Some(b);
+            code.push(' ');
+            i += 1;
+            continue;
+        }
+
+        let ch = line[i..].chars().next().unwrap_or(' ');
+        code.push(ch);
+        i += ch.len_utf8();
+    }
+    (code, comment)
+}
+
+fn strip_code_only(line: &str, lang: SourceLang) -> String {
+    let mut dummy_block = false;
+    split_code_and_comment(line, lang, &mut dummy_block).0
+}
+
+fn has_word_bounded_as_any(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let needle = b"as any";
+    if bytes.len() < needle.len() {
+        return false;
+    }
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let mut start = 0usize;
+    while let Some(rel) = code[start..].find("as any") {
+        let pos = start + rel;
+        let before_ok = pos == 0 || !is_ident(bytes[pos - 1]);
+        let after_pos = pos + needle.len();
+        let after_ok = after_pos >= bytes.len() || !is_ident(bytes[after_pos]);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+fn scan_test_metrics(content: &str, test_file: bool, lang: SourceLang) -> (u32, u32) {
+    let mut rust_scope = RustTestScope::Outside;
+    let mut in_block_comment = false;
     let mut skips = 0u32;
     let mut asserts = 0u32;
     for line in content.lines() {
         let trimmed = line.trim();
+        let (code, _) = split_code_and_comment(trimmed, lang, &mut in_block_comment);
+        let in_test = if test_file {
+            true
+        } else if lang == SourceLang::Rust {
+            rust_scope.advance(trimmed, &code)
+        } else {
+            false
+        };
         if !in_test {
-            if is_rust && trimmed.starts_with("#[cfg(test)]") {
-                in_test = true;
-            }
             continue;
         }
-        if trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*') {
+        let code_trimmed = code.trim();
+        if code_trimmed.is_empty() {
             continue;
         }
-        let lower = trimmed.to_ascii_lowercase();
-        if TEST_SKIP_MARKERS.iter().any(|m| lower.contains(m)) {
+        let lower = code_trimmed.to_ascii_lowercase();
+        let is_skip = match lang {
+            SourceLang::JsTs => JS_TEST_SKIP_MARKERS.iter().any(|m| lower.contains(m)),
+            SourceLang::Rust => trimmed.starts_with("#[ignore") || lower.contains("#[ignore"),
+            SourceLang::Python => PY_TEST_SKIP_MARKERS.iter().any(|m| lower.contains(m)),
+            SourceLang::Go => lower.contains("t.skip("),
+            SourceLang::Other => false,
+        };
+        if is_skip {
             skips = skips.saturating_add(1);
         }
         if lower.contains("assert")
             || lower.contains("expect(")
             || lower.contains("should.")
             || lower.contains("require.")
-            || trimmed.contains("t.Error")
-            || trimmed.contains("t.Fatal")
+            || code_trimmed.contains("t.Error")
+            || code_trimmed.contains("t.Fatal")
         {
             asserts = asserts.saturating_add(1);
         }
@@ -318,26 +556,42 @@ fn scan_test_metrics(content: &str, test_file: bool, is_rust: bool) -> (u32, u32
     (skips, asserts)
 }
 
-fn scan_hard_escapes(content: &str, is_rust: bool) -> HashMap<&'static str, u32> {
+fn scan_hard_escapes(content: &str, lang: SourceLang) -> HashMap<&'static str, u32> {
     let mut counts: HashMap<&'static str, u32> = HashMap::new();
+    let mut rust_scope = RustTestScope::Outside;
+    let mut in_block_comment = false;
     for line in content.lines() {
         let trimmed = line.trim();
-        if is_rust && trimmed.starts_with("#[cfg(test)]") {
-            break;
-        }
-        let is_directive = trimmed.contains("@ts-")
-            || trimmed.contains("eslint-disable")
-            || trimmed.contains("oxlint-disable")
-            || trimmed.contains("type: ignore");
-        if !is_directive
-            && (trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with('*'))
-        {
+        let (code, comment) = split_code_and_comment(trimmed, lang, &mut in_block_comment);
+        if lang == SourceLang::Rust && rust_scope.advance(trimmed, &code) {
             continue;
         }
-        for &(needle, label) in HARD_ESCAPES {
-            if trimmed.contains(needle) {
-                *counts.entry(label).or_insert(0) += 1;
+
+        // Comment-directive escapes (only inside real comments, never inside string literals)
+        match lang {
+            SourceLang::JsTs => {
+                for &(needle, label) in JS_DIRECTIVE_ESCAPES {
+                    if comment.contains(needle) {
+                        *counts.entry(label).or_insert(0) += 1;
+                    }
+                }
+                if has_word_bounded_as_any(&code) {
+                    *counts.entry("as any").or_insert(0) += 1;
+                }
             }
+            SourceLang::Rust => {
+                for &(needle, label) in RUST_CODE_ESCAPES {
+                    if code.contains(needle) {
+                        *counts.entry(label).or_insert(0) += 1;
+                    }
+                }
+            }
+            SourceLang::Python => {
+                if comment.contains("type: ignore") {
+                    *counts.entry("# type: ignore").or_insert(0) += 1;
+                }
+            }
+            SourceLang::Go | SourceLang::Other => {}
         }
     }
     counts
@@ -434,5 +688,33 @@ mod tests {
         let p = analyze_content("src/foo.test.ts", cur, Some(base));
         assert_eq!(p.secret_leak_line, None);
         assert_eq!(p.escape_delta, 0);
+    }
+
+    #[test]
+    fn language_scoped_escapes_and_cfg_test_scope_avoid_false_positives() {
+        // Go inline comment containing "as any" must NOT flag TS escape hatch
+        let go_cur = "package rpc\nfunc ping() { c.last = now() // alive, as any event does\n}\n";
+        let go_p = analyze_content("extensions/rpc_client.go", go_cur, Some("package rpc\n"));
+        assert_eq!(go_p.escape_delta, 0);
+
+        // Rust fixture containing TS escape strings must NOT flag
+        let rs_fix = "const DEMO: &str = \"// @ts-ignore\\nconst x = y as any;\";\n";
+        let fix_p = analyze_content("src/state/fixtures/inspect.rs", rs_fix, Some(""));
+        assert_eq!(fix_p.escape_delta, 0);
+
+        // Rust #[cfg(test)] helper fn (with char literal '{' & array return [u8; 2]) followed by
+        // production Iterator::skip() must NOT flag test_skips_added, and #[cfg(test)] mod tests;
+        // followed by production unsafe {} with lifetimes MUST flag unsafe!
+        let rs_base = "#[cfg(test)]\nmod tests;\npub fn render<'a>(xs: &'a [u8]) -> usize {\n    xs.iter().skip(1).count()\n}\n";
+        let rs_cur = "#[cfg(test)]\nmod tests;\nimpl Panel {\n    #[cfg(test)]\n    fn helper() -> [u8; 2] { let _ = '{'; [1, 2] }\n    pub fn render<'a>(&self, xs: &'a [u8]) -> usize {\n        let _ = xs.iter().skip(1).skip(2).count();\n        unsafe { 42 }\n    }\n}\n";
+        let rs_p = analyze_content("src/dialogs/task_monitor.rs", rs_cur, Some(rs_base));
+        assert_eq!(rs_p.test_skips_added, 0);
+        assert_eq!(rs_p.escape_delta, 1);
+        assert_eq!(rs_p.escape_tokens, vec!["unsafe"]);
+
+        // TS comment directive + word-bounded `as any` ARE caught, while JSDoc block comments & `has any` are ignored
+        let ts_cur = "/**\n * Accepts input as any object.\n */\n// oxlint-disable-next-line\nconst msg = 'has any';\nconst bad = x as any;\n";
+        let ts_p = analyze_content("src/Modal.tsx", ts_cur, Some(""));
+        assert_eq!(ts_p.escape_delta, 2);
     }
 }

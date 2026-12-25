@@ -76,11 +76,16 @@ pub fn is_hard_noise_filename(name: &str) -> bool {
     if name.starts_with(".#")
         || name.starts_with(".~")
         || name.starts_with("._")
+        || name.starts_with("--")
         || (name.starts_with('#') && name.ends_with('#'))
+        || is_rsync_temp_name(name)
     {
         return true;
     }
     let lower = name.to_ascii_lowercase();
+    if lower.contains(".timestamp-") && (lower.ends_with(".mjs") || lower.ends_with(".js")) {
+        return true;
+    }
     lower.ends_with('~')
         || lower.ends_with(".swp")
         || lower.ends_with(".swo")
@@ -125,6 +130,28 @@ pub fn is_hard_noise_filename(name: &str) -> bool {
         || lower.ends_with(".profraw")
         || lower.ends_with(".gcda")
         || lower.ends_with(".gcno")
+}
+
+/// Detects rsync atomic staging files like `.guide.md.Ab12Cd` / `.helper.cjs.Xy98Zw`
+/// while preserving real dotfiles like `.env.backup`, `.env.local`, or `.npmrc.sample`.
+fn is_rsync_temp_name(name: &str) -> bool {
+    if !name.starts_with('.') {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with(".env.") {
+        return false;
+    }
+    let rest = &name[1..];
+    let Some((prefix, suffix)) = rest.rsplit_once('.') else {
+        return false;
+    };
+    !prefix.is_empty()
+        && suffix.len() == 6
+        && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+        && suffix
+            .bytes()
+            .any(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
 }
 
 /// Detects extensionless >=32-char lowercase hex CAS blob names (e.g. R2/Miniflare blobs).
@@ -178,6 +205,7 @@ pub fn is_fs_only_noise_path(path: &Path) -> bool {
             || lower.ends_with(".map")
             || lower.ends_with(".db")
             || lower.starts_with("dev-")
+            || is_lockfile_name(name)
         {
             return true;
         }
@@ -185,7 +213,7 @@ pub fn is_fs_only_noise_path(path: &Path) -> bool {
     false
 }
 
-pub fn is_lockfile_or_generated_name(name: &str) -> bool {
+pub fn is_lockfile_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     matches!(
         lower.as_str(),
@@ -201,7 +229,13 @@ pub fn is_lockfile_or_generated_name(name: &str) -> bool {
             | "flake.lock"
             | "composer.lock"
             | "gemfile.lock"
-    ) || lower.ends_with(".min.js")
+    )
+}
+
+pub fn is_lockfile_or_generated_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    is_lockfile_name(name)
+        || lower.ends_with(".min.js")
         || lower.ends_with(".min.css")
         || lower.ends_with(".d.ts")
         || lower.ends_with(".generated.ts")
@@ -278,8 +312,14 @@ mod tests {
             "/repo/blobs/fd30f6240015c99ca27ade46e5d43668fd2bf98ca56000001a298d5c7bb"
         )));
         assert!(is_hard_noise_path(Path::new("/repo/src/foo.rs.tmp.12345")));
+        assert!(is_hard_noise_path(Path::new(
+            "/repo/web/vitest.config.ts.timestamp-1798150000-abcdef.mjs"
+        )));
+        assert!(is_hard_noise_path(Path::new("/repo/docs/.guide.md.Ab12Cd")));
+        assert!(is_hard_noise_path(Path::new("/repo/--scene")));
         assert!(is_fs_only_noise_path(Path::new("/repo/tmp/dev-CKnIc5")));
         assert!(is_fs_only_noise_path(Path::new("/repo/dist/bundle.js")));
+        assert!(is_fs_only_noise_path(Path::new("/repo/pnpm-lock.yaml")));
 
         assert!(!is_hard_noise_path(Path::new(
             "/repo/src/orderDraft.test.ts"
@@ -288,6 +328,8 @@ mod tests {
             "/repo/src/orderDraft.test.ts"
         )));
         assert!(!is_hard_noise_path(Path::new("/repo/.env.local")));
+        assert!(!is_hard_noise_path(Path::new("/repo/.env.backup")));
+        assert!(!is_hard_noise_path(Path::new("/repo/.npmrc.sample")));
     }
 
     #[test]

@@ -1,12 +1,14 @@
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
-use pulse_protocol::{AgentInfo, CloneLink, LineTouch, PulseAction, StreamEvent};
+use pulse_protocol::{AgentInfo, CloneLink, FileNode, LineTouch, PulseAction, StreamEvent};
 
-use crate::security::{count_safe_file_lines, count_str_lines, read_safe_file};
+use crate::noise::is_baseline_skipped_path;
+use crate::security::{count_str_lines, probe_safe_file_lines, read_safe_file};
 
 use super::super::InnerState;
 use super::super::clones::{FileFingerprint, build_fingerprint};
-use super::super::signals::{ContentProbe, analyze_content};
+use super::super::signals::{ContentProbe, analyze_content, is_test_path};
 use super::{
     AGENT_FOLDER_WINDOW_MS, BULK_THRESHOLD, BULK_WINDOW_MS, CLONE_READ_CAP_BYTES,
     CONTENTION_WINDOW_MS, MAX_MUTATION_TIMESTAMPS, THRASH_WINDOW_MS,
@@ -23,14 +25,15 @@ pub(super) struct DiskProbeInput {
     pub session_baseline_str: Option<String>,
 }
 
-pub(super) async fn probe_file_on_disk(
-    input: DiskProbeInput,
-) -> (
-    bool,
-    Option<u32>,
-    Option<FileFingerprint>,
-    Option<ContentProbe>,
-) {
+pub(super) struct DiskProbeResult {
+    pub missing: bool,
+    pub is_binary: bool,
+    pub line_count: Option<u32>,
+    pub fingerprint: Option<FileFingerprint>,
+    pub content_probe: Option<ContentProbe>,
+}
+
+pub(super) async fn probe_file_on_disk(input: DiskProbeInput) -> DiskProbeResult {
     let DiskProbeInput {
         valid_probe,
         fname_probe,
@@ -44,22 +47,54 @@ pub(super) async fn probe_file_on_disk(
     tokio::task::spawn_blocking(move || {
         let missing = !valid_probe.exists();
         if missing || redacted || (from_hook && action == PulseAction::Delete) {
-            return (missing, None, None, None);
+            return DiskProbeResult {
+                missing,
+                is_binary: false,
+                line_count: None,
+                fingerprint: None,
+                content_probe: None,
+            };
         }
-        if want_fp
-            && let Ok(rf) = read_safe_file(&valid_probe, CLONE_READ_CAP_BYTES)
-            && !rf.binary
-            && let Some(content) = rf.content
-        {
-            let lc = Some(count_str_lines(&content));
-            let fp = build_fingerprint(fname_probe, &content);
-            let probe = analyze_content(&rel_probe, &content, session_baseline_str.as_deref());
-            return (false, lc, Some(fp), Some(probe));
+        if want_fp && let Ok(rf) = read_safe_file(&valid_probe, CLONE_READ_CAP_BYTES) {
+            if rf.binary {
+                return DiskProbeResult {
+                    missing: false,
+                    is_binary: true,
+                    line_count: None,
+                    fingerprint: None,
+                    content_probe: None,
+                };
+            }
+            if let Some(content) = rf.content {
+                let lc = Some(count_str_lines(&content));
+                let fp = build_fingerprint(fname_probe, is_test_path(&rel_probe), &content);
+                let probe = analyze_content(&rel_probe, &content, session_baseline_str.as_deref());
+                return DiskProbeResult {
+                    missing: false,
+                    is_binary: false,
+                    line_count: lc,
+                    fingerprint: Some(fp),
+                    content_probe: Some(probe),
+                };
+            }
         }
-        (false, count_safe_file_lines(&valid_probe), None, None)
+        let (lc, is_binary) = probe_safe_file_lines(&valid_probe);
+        DiskProbeResult {
+            missing: false,
+            is_binary,
+            line_count: lc,
+            fingerprint: None,
+            content_probe: None,
+        }
     })
     .await
-    .unwrap_or((false, None, None, None))
+    .unwrap_or(DiskProbeResult {
+        missing: false,
+        is_binary: false,
+        line_count: None,
+        fingerprint: None,
+        content_probe: None,
+    })
 }
 
 pub(super) fn update_agent_folder_drift(
@@ -99,7 +134,9 @@ pub(super) fn update_agent_folder_drift(
                 }
             }
             if dirty {
-                return Some(agent.clone());
+                let mut wire = agent.clone();
+                wire.output_tail = None;
+                return Some(wire);
             }
         }
     } else if let Some(agent) = inner.agents.get_mut(aid)
@@ -155,6 +192,7 @@ pub(super) fn update_mutation_windows(
     action: PulseAction,
     agent_id: Option<&str>,
     ts: u64,
+    back_attributed: bool,
 ) -> (u16, Vec<String>) {
     let times = inner
         .mutation_times
@@ -167,9 +205,13 @@ pub(super) fn update_mutation_windows(
         times.pop_front();
     }
     if action.is_mutation() {
-        times.push_back(ts);
-        while times.len() > MAX_MUTATION_TIMESTAMPS {
-            times.pop_front();
+        if back_attributed && let Some(last) = times.back_mut() {
+            *last = ts;
+        } else {
+            times.push_back(ts);
+            while times.len() > MAX_MUTATION_TIMESTAMPS {
+                times.pop_front();
+            }
         }
     }
     let recent_muts = times.len() as u16;
@@ -235,18 +277,42 @@ pub(super) fn apply_clone_fingerprint(
     path_str: &str,
     deleted: bool,
     fingerprint: Option<FileFingerprint>,
-) -> Option<Vec<CloneLink>> {
+) -> (Option<Vec<CloneLink>>, Vec<FileNode>) {
+    let mut changed_peers: Vec<FileNode> = Vec::new();
     if deleted {
         inner.clone_index.remove_file(repo_root, path_str);
         for peer in inner.files.values_mut() {
+            let before = peer.clones.len();
             peer.clones.retain(|c| c.peer_path != path_str);
+            if peer.clones.len() != before {
+                changed_peers.push(peer.clone());
+            }
         }
-        return Some(Vec::new());
+        return (Some(Vec::new()), changed_peers);
     }
-    let fp = fingerprint?;
+    let Some(fp) = fingerprint else {
+        return (None, changed_peers);
+    };
     let (links, reverse) = inner.clone_index.upsert_and_match(repo_root, path_str, fp);
+    let new_peer_set: HashSet<&str> = reverse.iter().map(|(p, _)| p.as_str()).collect();
+
+    // Purge stale reverse-links on peers that no longer match `path_str`.
+    for peer in inner.files.values_mut() {
+        if peer.repo_root == repo_root
+            && peer.path != path_str
+            && !new_peer_set.contains(peer.path.as_str())
+        {
+            let before = peer.clones.len();
+            peer.clones.retain(|c| c.peer_path != path_str);
+            if peer.clones.len() != before {
+                changed_peers.push(peer.clone());
+            }
+        }
+    }
+
     for (peer_path, rev_link) in reverse {
         if let Some(peer) = inner.files.get_mut(&peer_path) {
+            let prev = peer.clones.clone();
             if let Some(existing) = peer
                 .clones
                 .iter_mut()
@@ -255,13 +321,20 @@ pub(super) fn apply_clone_fingerprint(
                 *existing = rev_link;
             } else {
                 peer.clones.push(rev_link);
-                peer.clones
-                    .sort_by_key(|a| std::cmp::Reverse(a.shared_lines));
-                peer.clones.truncate(2);
+            }
+            peer.clones.sort_by(|a, b| {
+                b.shared_lines
+                    .cmp(&a.shared_lines)
+                    .then_with(|| b.is_stem_twin.cmp(&a.is_stem_twin))
+                    .then_with(|| a.peer_path.cmp(&b.peer_path))
+            });
+            peer.clones.truncate(2);
+            if peer.clones != prev {
+                changed_peers.push(peer.clone());
             }
         }
     }
-    Some(links)
+    (Some(links), changed_peers)
 }
 
 pub(super) fn other_repo_lines_added(
@@ -272,9 +345,16 @@ pub(super) fn other_repo_lines_added(
     inner
         .files
         .values()
-        .filter(|f| f.repo_root == repo_root && f.path != exclude_path && !f.deleted)
+        .filter(|f| {
+            f.repo_root == repo_root
+                && f.path != exclude_path
+                && !f.deleted
+                && !is_baseline_skipped_path(Path::new(&f.path))
+        })
         .map(|f| {
-            let base = f.baseline_line_count.unwrap_or(0);
+            let Some(base) = f.baseline_line_count else {
+                return 0;
+            };
             let cur = f.line_count.unwrap_or(base);
             (i64::from(cur) - i64::from(base)).max(0)
         })
