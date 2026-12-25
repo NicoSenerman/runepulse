@@ -26,8 +26,8 @@ use crate::orbit::nodes::{
 };
 use crate::orbit::orb_drag::{OrbDragFeel, WellPhysicsModel, compute_max_well_radii};
 use crate::orbit::well::{
-    WellDragFeel, add_repo_well_layer, build_agent_tether, build_clone_chord,
-    build_clone_midpoint_pill, clone_chord_ctrl,
+    AgentTetherSpec, CloneChordSpec, ClonePillSpec, WellDragFeel, add_repo_well_layer,
+    build_agent_tether, build_clone_chord, build_clone_midpoint_pill, clone_chord_ctrl,
 };
 use crate::shaders::CurveMode;
 use crate::state::selectors::{PartitionedRepos, partition_host_repos, resolve_tether_target};
@@ -670,20 +670,20 @@ pub fn build_orbital_constellation(
                 };
                 // Keep active cluster chords (+10 -> 12..16) cleanly behind twin orbs (18) & grabbed orb (30).
                 let chord_z = feel.z_lift + if in_drag_cluster { 10 } else { 0 };
-                canvas = canvas.child(build_clone_chord(
-                    &host_id,
+                canvas = canvas.child(build_clone_chord(CloneChordSpec {
+                    host_id: &host_id,
                     a,
                     b,
                     well,
-                    pal.purple_rgb,
+                    rgb: pal.purple_rgb,
                     intensity,
                     tension,
                     release_t,
                     drag_vel,
-                    ctx.animate_gpu,
-                    chord_spring,
-                    chord_z,
-                ));
+                    animate_gpu: ctx.animate_gpu,
+                    frame_spring: chord_spring,
+                    z_lift: chord_z,
+                }));
                 let promoted_pill = hovered_pair || (in_drag_cluster && orb_drag_in_well.is_some());
                 if zoom_scale >= 1.30 || organized_pair || promoted_pill {
                     let sag_tension = if release_t >= 0.0 { 0.0 } else { tension };
@@ -699,19 +699,19 @@ pub fn build_orbital_constellation(
                         promoted_pill,
                     ) {
                         placed_pill_rects.push(rect);
-                        canvas = canvas.child(build_clone_midpoint_pill(
-                            &host_id,
+                        canvas = canvas.child(build_clone_midpoint_pill(ClonePillSpec {
+                            host_id: &host_id,
                             a,
                             b,
                             bx,
                             by,
-                            link.shared_lines,
-                            link.is_stem_twin,
-                            promoted_pill,
-                            chord_spring,
-                            chord_z,
+                            shared_lines: link.shared_lines,
+                            is_stem_twin: link.is_stem_twin,
+                            promoted: promoted_pill,
+                            frame_spring: chord_spring,
+                            z_lift: chord_z,
                             pal,
-                        ));
+                        }));
                     }
                 }
             }
@@ -798,24 +798,24 @@ pub fn build_orbital_constellation(
                     };
                     let target_is_fresh =
                         target_file.is_some_and(|f| compute_heat(f, ctx.now).freshness > 0.01);
-                    canvas = canvas.child(build_agent_tether(
-                        &host_id,
-                        &agent.id,
+                    canvas = canvas.child(build_agent_tether(AgentTetherSpec {
+                        host_id: &host_id,
+                        agent_id: &agent.id,
                         beacon,
                         target,
                         well,
-                        tether_rgb,
+                        rgb: tether_rgb,
                         intensity,
-                        ctx.animate_gpu
+                        animated: ctx.animate_gpu
                             && (target_is_fresh || ag_hovered || (is_active_target && is_thrash)),
-                        if is_thrash {
+                        mode: if is_thrash {
                             CurveMode::ThrashTether
                         } else {
                             CurveMode::Tether
                         },
-                        target_orb_feel.spring,
-                        feel.z_lift + target_orb_feel.z_boost,
-                    ));
+                        frame_spring: target_orb_feel.spring,
+                        z_lift: feel.z_lift + target_orb_feel.z_boost,
+                    }));
                 }
             }
         }
