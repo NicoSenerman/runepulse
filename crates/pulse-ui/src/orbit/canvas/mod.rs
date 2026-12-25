@@ -20,14 +20,14 @@ use crate::state::selectors::{PartitionedRepos, partition_host_repos};
 use crate::state::{AppState, HostRuntime};
 use crate::views::stage::StageRenderCtx;
 
-pub(super) struct ViewCull {
-    pub in_all_zone: bool,
-    pub stage_w: f32,
-    pub view_h: f32,
+struct ViewCull {
+    in_all_zone: bool,
+    stage_w: f32,
+    view_h: f32,
 }
 
 impl ViewCull {
-    pub(super) fn in_view(&self, x: f32, y: f32, pad: f32) -> bool {
+    fn in_view(&self, x: f32, y: f32, pad: f32) -> bool {
         if self.in_all_zone {
             return true;
         }

@@ -298,7 +298,7 @@ fn run_rpc_worker(
 
                     handle_c.update(move |st, tx| {
                         st.apply_tree_inspect(
-                            crate::state::inspector_state::TreeInspectUpdate {
+                            crate::state::TreeInspectUpdate {
                                 host_id: &host_id,
                                 root_path: &root_path,
                                 subdir_rel: subdir_rel.as_deref(),

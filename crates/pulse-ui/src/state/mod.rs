@@ -30,6 +30,7 @@ pub use folder_index::{
 };
 pub use inspector_state::{
     AgentPopoverState, FileInspectorState, FileViewTab, InspectorFallbacks, InspectorState,
+    TreeInspectUpdate,
 };
 pub use milestones::{ArchMilestone, AwaySummary, MilestoneKind};
 pub use viewport::{DockMode, ScreenClass, ViewportProfile};

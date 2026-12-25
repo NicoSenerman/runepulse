@@ -8,9 +8,9 @@ use crate::theme::{Palette, TYPE_MONO};
 use crate::widgets::status_dot;
 
 pub struct AgentChipLodSpec<'a> {
-    pub s: &'a AppState,
-    pub h: &'a HostRuntime,
-    pub a: &'a AgentInfo,
+    pub state: &'a AppState,
+    pub host: &'a HostRuntime,
+    pub agent: &'a AgentInfo,
     pub folded_ids: &'a [String],
     pub pal: &'a Palette,
     pub show_repo_hint: bool,
@@ -29,9 +29,9 @@ pub fn build_agent_chip(
 ) -> El {
     let ids = [a.id.clone()];
     build_agent_chip_lod(AgentChipLodSpec {
-        s,
-        h,
-        a,
+        state: s,
+        host: h,
+        agent: a,
         folded_ids: &ids,
         pal,
         show_repo_hint,
@@ -47,9 +47,9 @@ pub fn build_agent_chip(
 /// hover highlights all folded agents and whose click focuses the repo to bloom them open).
 pub fn build_agent_chip_lod(spec: AgentChipLodSpec<'_>) -> El {
     let AgentChipLodSpec {
-        s,
-        h,
-        a,
+        state: s,
+        host: h,
+        agent: a,
         folded_ids,
         pal,
         show_repo_hint,

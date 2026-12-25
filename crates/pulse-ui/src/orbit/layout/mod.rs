@@ -102,34 +102,34 @@ pub struct RepoPackInput<'a> {
     pub agents: Vec<AgentPackInput>,
 }
 
-pub(super) struct LocalSector {
-    pub label: String,
-    pub count: usize,
-    pub angle: f32,
-    pub is_sprawl: bool,
+struct LocalSector {
+    label: String,
+    count: usize,
+    angle: f32,
+    is_sprawl: bool,
 }
 
-pub(super) struct LocalWell {
-    pub root: String,
-    pub repo_name: String,
-    pub branch: Option<String>,
-    pub bloated_count: usize,
-    pub has_bulk: bool,
-    pub compact: bool,
-    pub radius: f32,
-    pub orbs: Vec<PlacedOrb>,
-    pub agents: Vec<AgentPackInput>,
-    pub sectors: Vec<LocalSector>,
+struct LocalWell {
+    root: String,
+    repo_name: String,
+    branch: Option<String>,
+    bloated_count: usize,
+    has_bulk: bool,
+    compact: bool,
+    radius: f32,
+    orbs: Vec<PlacedOrb>,
+    agents: Vec<AgentPackInput>,
+    sectors: Vec<LocalSector>,
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct WellFootprint {
-    pub half_w: f32,
-    pub top_h: f32,
-    pub bot_h: f32,
+struct WellFootprint {
+    half_w: f32,
+    top_h: f32,
+    bot_h: f32,
 }
 
-pub(super) fn well_footprint(w: &LocalWell, stage_w: f32) -> WellFootprint {
+fn well_footprint(w: &LocalWell, stage_w: f32) -> WellFootprint {
     let mode = choose_crest_mode(w.radius, w.compact, 1.0);
     let (cw, ch) = estimate_crest_size(CrestSizeSpec {
         repo_name: &w.repo_name,

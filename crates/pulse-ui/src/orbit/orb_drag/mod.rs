@@ -14,7 +14,6 @@ use crate::orbit::layout::PlacedRepoWell;
 use crate::state::AppState;
 
 pub use handler::apply_orb_drag;
-pub use momentum::{MomentumStepParams, step_rubberband_momentum};
 
 /// Elastic pickup/rebound scale spring for individual file orbs.
 pub const ORB_SCALE_SPRING: Spring = Spring::new(0.30, 0.34);
@@ -318,11 +317,11 @@ impl OrbDragFeel {
 
 /// Ideal comfortable center-to-center spacing between two rubber-band bonded orbs so both orbs,
 /// their `≈ NL` chord pill, and dual full nameplates breathe cleanly side-by-side in screenshots.
-pub fn clone_band_rest_distance(r_a: f32, r_b: f32) -> f32 {
+fn clone_band_rest_distance(r_a: f32, r_b: f32) -> f32 {
     r_a + r_b + 84.0
 }
 
-pub fn sorted_edge_key(a: &str, b: &str) -> (String, String) {
+fn sorted_edge_key(a: &str, b: &str) -> (String, String) {
     if a <= b {
         (a.to_string(), b.to_string())
     } else {

@@ -4,7 +4,7 @@ use crate::state::{AppState, OrbPlacement};
 
 use super::{WellPhysicsModel, clone_band_rest_distance, sorted_edge_key};
 
-pub struct MomentumStepParams<'a> {
+pub(super) struct MomentumStepParams<'a> {
     pub grab_idx: usize,
     pub origin_placements: &'a HashMap<String, OrbPlacement>,
     pub drag_world_vel: [f32; 2],
@@ -37,7 +37,7 @@ pub(super) fn edge_stiffness(shared_lines: u32, is_stem_twin: bool, stretch: f32
 /// mass), inherit subtle swipe whip from the dragged orb, impart collision momentum when parting
 /// bystanders, and cushion off the glass well membrane.
 /// Returns `(edge_tension_map, max_tension, max_peer_movement_px, max_peer_speed_px_s)`.
-pub fn step_rubberband_momentum(
+pub(super) fn step_rubberband_momentum(
     st: &mut AppState,
     physics: &WellPhysicsModel,
     params: MomentumStepParams<'_>,

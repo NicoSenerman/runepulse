@@ -157,16 +157,7 @@ pub(in crate::state) fn recompute_repo_gut_signals(
 
     let mut updated = Vec::new();
     for (path_str, base_lc, cur_lc, old_gut) in candidates {
-        let other_added: i64 = inner
-            .files
-            .values()
-            .filter(|f| f.repo_root == repo_root && f.path != path_str && !f.deleted)
-            .map(|f| {
-                let base = f.baseline_line_count.unwrap_or(0);
-                let cur = f.line_count.unwrap_or(base);
-                (i64::from(cur) - i64::from(base)).max(0)
-            })
-            .sum();
+        let other_added = super::metrics::other_repo_lines_added(inner, repo_root, &path_str);
         let new_gut = compute_uncompensated_gut_pct(base_lc, cur_lc, other_added);
         if new_gut != old_gut
             && let Some(node) = inner.files.get_mut(&path_str)

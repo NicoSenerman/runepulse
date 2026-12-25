@@ -7,26 +7,26 @@ use pulse_protocol::{
     TimelineEvent,
 };
 
-use crate::hosts::HostConfig;
 use crate::theme::MonokaiVariant;
 
-use super::{AppState, HostConnStatus, HostRuntime, SelectedHost, now_ms};
+use super::fixtures::ensure_demo_hosts;
+use super::{AppState, HostConnStatus, HostRuntime, now_ms};
 
-pub(super) struct StoryFileSpec<'a> {
-    pub repo: &'a str,
-    pub rel: &'a str,
-    pub action: PulseAction,
-    pub age_s: u64,
-    pub touches: u32,
-    pub add: u32,
-    pub rem: u32,
-    pub lines: Option<u32>,
-    pub baseline: Option<u32>,
-    pub agent: Option<(&'a str, &'a str)>,
-    pub redacted: bool,
+struct StoryFileSpec<'a> {
+    repo: &'a str,
+    rel: &'a str,
+    action: PulseAction,
+    age_s: u64,
+    touches: u32,
+    add: u32,
+    rem: u32,
+    lines: Option<u32>,
+    baseline: Option<u32>,
+    agent: Option<(&'a str, &'a str)>,
+    redacted: bool,
 }
 
-pub(super) fn story_file(now: u64, spec: StoryFileSpec<'_>) -> FileNode {
+fn story_file(now: u64, spec: StoryFileSpec<'_>) -> FileNode {
     let StoryFileSpec {
         repo,
         rel,
@@ -107,7 +107,7 @@ pub(super) fn story_file(now: u64, spec: StoryFileSpec<'_>) -> FileNode {
     }
 }
 
-pub(super) fn story_repo(now: u64, name: &str, branch: &str, dirty: usize) -> RepoInfo {
+fn story_repo(now: u64, name: &str, branch: &str, dirty: usize) -> RepoInfo {
     RepoInfo {
         root: format!("/workspace/{name}"),
         name: name.into(),
@@ -117,16 +117,16 @@ pub(super) fn story_repo(now: u64, name: &str, branch: &str, dirty: usize) -> Re
     }
 }
 
-pub(super) struct TimelineEntrySpec<'a> {
-    pub agent: (&'a str, &'a str),
-    pub action: PulseAction,
-    pub repo: &'a str,
-    pub rel: Option<&'a str>,
-    pub exit_code: Option<i32>,
-    pub summary: &'a str,
+struct TimelineEntrySpec<'a> {
+    agent: (&'a str, &'a str),
+    action: PulseAction,
+    repo: &'a str,
+    rel: Option<&'a str>,
+    exit_code: Option<i32>,
+    summary: &'a str,
 }
 
-pub(super) fn push_timeline(host: &mut HostRuntime, now: u64, spec: TimelineEntrySpec<'_>) {
+fn push_timeline(host: &mut HostRuntime, now: u64, spec: TimelineEntrySpec<'_>) {
     let seq = host.timeline.back().map_or(1, |e| e.seq + 1);
     host.timeline.push_back(TimelineEvent {
         seq,
@@ -148,22 +148,7 @@ pub(super) fn push_timeline(host: &mut HostRuntime, now: u64, spec: TimelineEntr
 impl AppState {
     /// Beat 0 of the live story showcase: calm pulsing `LIVE` radar with 2 idle-to-active agents.
     pub fn seed_story_start(&mut self) {
-        let mk_host = |id: &str, url: &str, ssh: Option<&str>| {
-            HostRuntime::new(HostConfig {
-                id: id.into(),
-                label: id.into(),
-                url: url.into(),
-                zed_ssh: ssh.map(str::to_string),
-                bearer_token: None,
-                bearer_token_env: None,
-            })
-        };
-        self.hosts = vec![
-            mk_host("devbox", "http://devbox:7742", Some("devbox")),
-            mk_host("local", "http://127.0.0.1:7742", None),
-            mk_host("cloud", "http://cloud-box:7742", Some("cloud-box")),
-        ];
-        self.selected_host = SelectedHost::One(0);
+        ensure_demo_hosts(self);
         self.theme.dark = true;
         self.theme.variant = MonokaiVariant::Machine;
         self.story_step = Some(0);

@@ -276,7 +276,7 @@ fn micro_action_btn(
         .child(text(label).font(TYPE_MICRO).color(pal.fg_dim))
 }
 
-pub(super) fn empty_lens_notice(title: &'static str, subtitle: &'static str, pal: &Palette) -> El {
+fn empty_lens_notice(title: &'static str, subtitle: &'static str, pal: &Palette) -> El {
     col()
         .grow(1.0)
         .w_full()

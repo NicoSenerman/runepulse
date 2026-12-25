@@ -16,10 +16,10 @@ pub use tethers::{
 };
 
 /// Taut magnetic-glass spring for pickup scale lift & settle rebound.
-pub(super) const JELLY_SCALE_SPRING: Spring = Spring::new(0.36, 0.30);
+const JELLY_SCALE_SPRING: Spring = Spring::new(0.36, 0.30);
 /// Crisp damped swing spring for repo crest tilt.
-pub(super) const CREST_TILT_SPRING: Spring = Spring::new(0.28, 0.22);
-/// Slightly livelier swing spring for orbiting agent satellites (shared with `nodes.rs`).
+const CREST_TILT_SPRING: Spring = Spring::new(0.28, 0.22);
+/// Slightly livelier swing spring for orbiting agent satellites (shared with `orbit::nodes`).
 pub const BEACON_TILT_SPRING: Spring = Spring::new(0.32, 0.28);
 
 /// Per-repo live drag feel: hand-locked membrane + GPU 360° liquid ellipse stretch +

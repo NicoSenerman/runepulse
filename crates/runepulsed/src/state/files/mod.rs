@@ -19,14 +19,14 @@ pub(in crate::state) use metrics::compute_thrash_score;
 pub(in crate::state) use reconcile::recompute_repo_gut_signals;
 
 const MAX_TOUCHES_PER_FILE: usize = 32;
-pub(super) const MAX_MUTATION_TIMESTAMPS: usize = 16;
-pub(super) const THRASH_WINDOW_MS: u64 = 180_000;
-pub(super) const CONTENTION_WINDOW_MS: u64 = 300_000;
-pub(super) const AGENT_FOLDER_WINDOW_MS: u64 = 600_000;
-pub(super) const DELETED_FILE_TTL_MS: u64 = 5 * 60 * 1000;
-pub(super) const CLONE_READ_CAP_BYTES: u64 = 128 * 1024;
+const MAX_MUTATION_TIMESTAMPS: usize = 16;
+const THRASH_WINDOW_MS: u64 = 180_000;
+const CONTENTION_WINDOW_MS: u64 = 300_000;
+const AGENT_FOLDER_WINDOW_MS: u64 = 600_000;
+const DELETED_FILE_TTL_MS: u64 = 5 * 60 * 1000;
+const CLONE_READ_CAP_BYTES: u64 = 128 * 1024;
 const DEDUP_WINDOW_MS: u64 = 1200;
-pub(super) const BULK_WINDOW_MS: u64 = 500;
+const BULK_WINDOW_MS: u64 = 500;
 pub const BULK_THRESHOLD: usize = 10;
 
 pub struct FilePulseInput<'a> {

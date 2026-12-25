@@ -91,20 +91,20 @@ pub(super) fn ensure_demo_hosts(s: &mut AppState) {
     s.selected_host = SelectedHost::One(0);
 }
 
-pub(super) struct DemoFileSpec<'a> {
-    pub repo: &'a str,
-    pub rel: &'a str,
-    pub action: PulseAction,
-    pub age_s: u64,
-    pub touches: u32,
-    pub add: u32,
-    pub rem: u32,
-    pub lines: Option<u32>,
-    pub agent: Option<(&'a str, &'a str)>,
-    pub redacted: bool,
+struct DemoFileSpec<'a> {
+    repo: &'a str,
+    rel: &'a str,
+    action: PulseAction,
+    age_s: u64,
+    touches: u32,
+    add: u32,
+    rem: u32,
+    lines: Option<u32>,
+    agent: Option<(&'a str, &'a str)>,
+    redacted: bool,
 }
 
-pub(super) fn mk_file(now: u64, spec: DemoFileSpec<'_>) -> FileNode {
+fn mk_file(now: u64, spec: DemoFileSpec<'_>) -> FileNode {
     let DemoFileSpec {
         repo,
         rel,
@@ -188,7 +188,7 @@ pub(super) fn mk_file(now: u64, spec: DemoFileSpec<'_>) -> FileNode {
     }
 }
 
-pub(super) fn mk_repo(now: u64, name: &str, branch: &str, dirty: usize, age_s: u64) -> RepoInfo {
+fn mk_repo(now: u64, name: &str, branch: &str, dirty: usize, age_s: u64) -> RepoInfo {
     RepoInfo {
         root: format!("/workspace/{name}"),
         name: name.into(),

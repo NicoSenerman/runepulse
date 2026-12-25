@@ -58,6 +58,7 @@ pub fn build_file_orb_node(spec: FileOrbSpec<'_>) -> El {
     let contested = is_contested(file);
 
     let bt = effective_bloat_tier(file);
+    // Keep clone-bearing read orbs on the shader path so highlighting a twin never pops box size.
     let use_lightweight_orb = !orb.is_mutation
         && file.clones.is_empty()
         && !is_live
@@ -142,6 +143,8 @@ pub fn build_file_orb_node(spec: FileOrbSpec<'_>) -> El {
             })
     };
 
+    // Always attach `scale` + `scale_motion` and omit `press_scale` on draggable orbs so crossing
+    // the 3px drag threshold never triggers Rune's 1-frame stale `P_PRESS_SCALE` snap.
     if let Some((physics, orb_idx)) = drag_ctx {
         node = node
             .scale(orb_feel.lift_scale)

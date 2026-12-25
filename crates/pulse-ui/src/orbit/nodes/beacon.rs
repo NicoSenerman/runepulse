@@ -37,9 +37,9 @@ pub fn build_orbit_agent_beacon(spec: OrbitBeaconSpec<'_>) -> El {
     folded_ids.push(beacon.agent_id.clone());
     folded_ids.extend(beacon.extra_agent_ids.iter().cloned());
     let chip = build_agent_chip_lod(AgentChipLodSpec {
-        s: ctx.s,
-        h,
-        a,
+        state: ctx.s,
+        host: h,
+        agent: a,
         folded_ids: &folded_ids,
         pal: ctx.pal,
         show_repo_hint: false,

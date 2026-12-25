@@ -264,6 +264,23 @@ pub(super) fn apply_clone_fingerprint(
     Some(links)
 }
 
+pub(super) fn other_repo_lines_added(
+    inner: &InnerState,
+    repo_root: &str,
+    exclude_path: &str,
+) -> i64 {
+    inner
+        .files
+        .values()
+        .filter(|f| f.repo_root == repo_root && f.path != exclude_path && !f.deleted)
+        .map(|f| {
+            let base = f.baseline_line_count.unwrap_or(0);
+            let cur = f.line_count.unwrap_or(base);
+            (i64::from(cur) - i64::from(base)).max(0)
+        })
+        .sum()
+}
+
 pub(super) fn compute_repo_compensation(
     inner: &mut InnerState,
     repo_root: &str,
@@ -281,16 +298,7 @@ pub(super) fn compute_repo_compensation(
         repo_tests.insert(path_str.to_string(), (p.test_assert_delta, ts));
         repo_tests.retain(|_, (_, t)| ts.saturating_sub(*t) <= CONTENTION_WINDOW_MS);
     }
-    let other_repo_lines_added: i64 = inner
-        .files
-        .values()
-        .filter(|f| f.repo_root == repo_root && f.path != path_str && !f.deleted)
-        .map(|f| {
-            let base = f.baseline_line_count.unwrap_or(0);
-            let cur = f.line_count.unwrap_or(base);
-            (i64::from(cur) - i64::from(base)).max(0)
-        })
-        .sum();
+    let other_repo_lines_added = other_repo_lines_added(inner, repo_root, path_str);
     let other_repo_test_asserts_gained: i32 = inner
         .test_assert_deltas
         .get(repo_root)

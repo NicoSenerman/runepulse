@@ -2,10 +2,8 @@ use std::collections::HashMap;
 
 use crate::state::{AppState, OrbPlacement};
 
-use super::{
-    MomentumStepParams, OrbBaseNode, WellPhysicsModel, clone_band_rest_distance, sorted_edge_key,
-    step_rubberband_momentum,
-};
+use super::momentum::{MomentumStepParams, step_rubberband_momentum};
+use super::{OrbBaseNode, WellPhysicsModel, clone_band_rest_distance, sorted_edge_key};
 
 fn test_physics() -> WellPhysicsModel {
     WellPhysicsModel {

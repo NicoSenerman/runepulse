@@ -20,7 +20,7 @@ use ignore_cache::{RepoIgnoreCache, collect_watchable_dirs};
 const MAX_DIRS_PER_REPO: usize = 450;
 const COALESCE_TICK_MS: u64 = 150;
 
-pub(super) enum WatchCmd {
+enum WatchCmd {
     AddSubtree(PathBuf),
     RemoveDir(PathBuf),
 }
