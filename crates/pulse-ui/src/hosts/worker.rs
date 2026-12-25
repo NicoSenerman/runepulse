@@ -298,12 +298,14 @@ fn run_rpc_worker(
 
                     handle_c.update(move |st, tx| {
                         st.apply_tree_inspect(
-                            &host_id,
-                            &root_path,
-                            subdir_rel.as_deref(),
-                            depth,
-                            request_gen,
-                            result,
+                            crate::state::inspector_state::TreeInspectUpdate {
+                                host_id: &host_id,
+                                root_path: &root_path,
+                                subdir_rel: subdir_rel.as_deref(),
+                                depth,
+                                request_gen,
+                                resp: result,
+                            },
                             tx,
                         );
                     });
