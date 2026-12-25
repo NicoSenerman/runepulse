@@ -1,6 +1,8 @@
 use crate::format::middle_truncate;
 
-use super::super::chrome::{choose_crest_mode, estimate_crest_size, resolve_well_chrome};
+use super::super::chrome::{
+    ChromeResolveOpts, CrestSizeSpec, choose_crest_mode, estimate_crest_size, resolve_well_chrome,
+};
 use super::super::labels::well_label_budget;
 use super::{
     LocalSector, LocalWell, PlacedAgentBeacon, PlacedOrb, PlacedRepoWell, PlacedSector,
@@ -80,18 +82,18 @@ pub(super) fn auto_frame_wells(
         let est_budget = well_label_budget(wr, orbs.len(), is_focused);
         let est_hidden = orbs.len().saturating_sub(est_budget);
         let mode = choose_crest_mode(wr, lw.compact, 1.0);
-        let (crest_w, crest_h) = estimate_crest_size(
-            &lw.repo_name,
-            lw.branch.as_deref(),
-            lw.bloated_count,
-            est_hidden,
-            lw.has_bulk,
-            false,
-            false,
-            wr,
+        let (crest_w, crest_h) = estimate_crest_size(CrestSizeSpec {
+            repo_name: &lw.repo_name,
+            branch: lw.branch.as_deref(),
+            bloated_count: lw.bloated_count,
+            hidden_labels: est_hidden,
+            has_bulk: lw.has_bulk,
+            has_tidy: false,
+            in_all_zone: false,
+            well_radius: wr,
             mode,
             stage_w,
-        );
+        });
         let crest_x = (wcx - crest_w * 0.5).clamp(10.0, (stage_w - crest_w - 10.0).max(10.0));
         let crest_y = (wcy - wr - crest_h - 8.0).max(8.0);
 
@@ -141,13 +143,15 @@ pub(super) fn auto_frame_wells(
     // Globally resolve all repo crests and orbiting agent beacons before placing sector ticks.
     resolve_well_chrome(
         &mut placed_wells,
-        stage_w,
-        canvas_h,
-        1.0,
-        false,
-        false,
-        false,
-        &[],
+        ChromeResolveOpts {
+            stage_w,
+            canvas_h,
+            zoom_scale: 1.0,
+            cull_viewport: false,
+            allow_top_crest_pin: false,
+            in_all_zone: false,
+            has_tidy: &[],
+        },
     );
 
     place_well_sectors(&mut placed_wells, pending_sectors, stage_w, canvas_h);

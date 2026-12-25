@@ -7,6 +7,19 @@ use crate::state::{AppState, HostRuntime};
 use crate::theme::{Palette, TYPE_MONO};
 use crate::widgets::status_dot;
 
+pub struct AgentChipLodSpec<'a> {
+    pub s: &'a AppState,
+    pub h: &'a HostRuntime,
+    pub a: &'a AgentInfo,
+    pub folded_ids: &'a [String],
+    pub pal: &'a Palette,
+    pub show_repo_hint: bool,
+    pub compact: bool,
+    pub blocked_total: usize,
+    pub any_err: bool,
+    pub focus_repo_on_click: Option<String>,
+}
+
 pub fn build_agent_chip(
     s: &AppState,
     h: &HostRuntime,
@@ -15,25 +28,36 @@ pub fn build_agent_chip(
     show_repo_hint: bool,
 ) -> El {
     let ids = [a.id.clone()];
-    build_agent_chip_lod(s, h, a, &ids, pal, show_repo_hint, false, 0, false, None)
+    build_agent_chip_lod(AgentChipLodSpec {
+        s,
+        h,
+        a,
+        folded_ids: &ids,
+        pal,
+        show_repo_hint,
+        compact: false,
+        blocked_total: 0,
+        any_err: false,
+        focus_repo_on_click: None,
+    })
 }
 
 /// Renders an agent session capsule with optional zoomed-out overview folding (`compact = true`,
 /// `folded_ids.len() > 1` collapses multiple beacons on a well into one crisp radar badge whose
 /// hover highlights all folded agents and whose click focuses the repo to bloom them open).
-#[allow(clippy::too_many_arguments)]
-pub fn build_agent_chip_lod(
-    s: &AppState,
-    h: &HostRuntime,
-    a: &AgentInfo,
-    folded_ids: &[String],
-    pal: &Palette,
-    show_repo_hint: bool,
-    compact: bool,
-    blocked_total: usize,
-    any_err: bool,
-    focus_repo_on_click: Option<String>,
-) -> El {
+pub fn build_agent_chip_lod(spec: AgentChipLodSpec<'_>) -> El {
+    let AgentChipLodSpec {
+        s,
+        h,
+        a,
+        folded_ids,
+        pal,
+        show_repo_hint,
+        compact,
+        blocked_total,
+        any_err,
+        focus_repo_on_click,
+    } = spec;
     let status_col = pal.agent_status_color(a.status);
     let is_blocked = a.status == AgentStatus::Blocked || blocked_total > 0;
     let has_err = any_err

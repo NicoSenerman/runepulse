@@ -8,7 +8,10 @@ use std::collections::HashMap;
 
 use pulse_protocol::FileNode;
 
-use super::chrome::{CrestMode, choose_crest_mode, estimate_crest_size, resolve_well_chrome};
+use super::chrome::{
+    ChromeResolveOpts, CrestMode, CrestSizeSpec, choose_crest_mode, estimate_crest_size,
+    resolve_well_chrome,
+};
 use super::labels::place_global_labels;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,18 +131,18 @@ pub(super) struct WellFootprint {
 
 pub(super) fn well_footprint(w: &LocalWell, stage_w: f32) -> WellFootprint {
     let mode = choose_crest_mode(w.radius, w.compact, 1.0);
-    let (cw, ch) = estimate_crest_size(
-        &w.repo_name,
-        w.branch.as_deref(),
-        w.bloated_count,
-        w.orbs.len().saturating_sub(6),
-        w.has_bulk,
-        false,
-        false,
-        w.radius,
+    let (cw, ch) = estimate_crest_size(CrestSizeSpec {
+        repo_name: &w.repo_name,
+        branch: w.branch.as_deref(),
+        bloated_count: w.bloated_count,
+        hidden_labels: w.orbs.len().saturating_sub(6),
+        has_bulk: w.has_bulk,
+        has_tidy: false,
+        in_all_zone: false,
+        well_radius: w.radius,
         mode,
         stage_w,
-    );
+    });
     let beacon_pad_x = if w.agents.is_empty() { 0.0 } else { 26.0 };
     let beacon_pad_y = if w.agents.is_empty() { 0.0 } else { 12.0 };
     WellFootprint {
@@ -195,13 +198,15 @@ pub fn layout_orbital_stage(
     if hidden_flipped {
         resolve_well_chrome(
             &mut placed_wells,
-            stage_w,
-            canvas_h,
-            1.0,
-            false,
-            false,
-            false,
-            &[],
+            ChromeResolveOpts {
+                stage_w,
+                canvas_h,
+                zoom_scale: 1.0,
+                cull_viewport: false,
+                allow_top_crest_pin: false,
+                in_all_zone: false,
+                has_tidy: &[],
+            },
         );
         place_global_labels(&mut placed_wells, stage_w, canvas_h, is_focused);
     }

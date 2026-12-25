@@ -306,13 +306,11 @@ pub fn place_global_labels_for_zoom(
             let lw = orb.label_w;
             if let Some((lx, ly, rect)) = find_free_slot(
                 orb,
-                lw,
-                lh,
+                [lw, lh],
                 well_r,
                 well_sparse,
                 &obstacles,
-                stage_w,
-                canvas_h,
+                [stage_w, canvas_h],
             ) {
                 orb.label_tier = tier;
                 orb.label_x = lx;
@@ -370,17 +368,16 @@ pub fn well_label_budget_for_zoom(
     area_budget.clamp(min_cap, max_cap).min(orb_count)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn find_free_slot(
     orb: &PlacedOrb,
-    lw: f32,
-    lh: f32,
+    size: [f32; 2],
     well_r: f32,
     well_sparse: bool,
     obstacles: &[Rect],
-    stage_w: f32,
-    canvas_h: f32,
+    bounds: [f32; 2],
 ) -> Option<(f32, f32, Rect)> {
+    let [lw, lh] = size;
+    let [stage_w, canvas_h] = bounds;
     let half_w = lw * 0.5 + 8.0;
     let half_h = lh * 0.5 + 8.0;
     let max_x = (stage_w - half_w).max(half_w);

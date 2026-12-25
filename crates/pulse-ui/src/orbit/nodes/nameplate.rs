@@ -1,195 +1,50 @@
 use std::sync::Arc;
 
-use pulse_protocol::{AgentInfo, FileNode, PulseAction};
+use pulse_protocol::{FileNode, PulseAction};
 use rune::tok::motion;
-use rune::{Color, Cursor, Drag, El, MotionIntent, Spring, Transition, Tx, col, el, row, text};
+use rune::{Cursor, Drag, El, Spring, Transition, Tx, col, el, row, text};
 
 use crate::format::{
     compact_folder_hint, file_matched_id, format_compact_age, format_compact_count,
     format_lines_compact,
 };
-use crate::orbit::layout::{LabelTier, PlacedAgentBeacon, PlacedOrb};
+use crate::orbit::layout::{LabelTier, PlacedOrb};
 use crate::orbit::metrics::{
-    BLOAT_HIGH_LINES, BLOAT_WARN_LINES, ORB_HALO_PAD, action_heat_rgb, compute_heat,
-    crossed_threshold, effective_bloat_tier, effective_display_action, growth_norm,
-    is_bloated_alarm, is_contested, is_legacy_quiet, session_line_delta, thrash_norm,
+    BLOAT_HIGH_LINES, BLOAT_WARN_LINES, action_heat_rgb, compute_heat, crossed_threshold,
+    effective_display_action, is_bloated_alarm, is_contested, session_line_delta,
 };
-use crate::orbit::orb_drag::{ORB_SCALE_SPRING, OrbDragFeel, WellPhysicsModel, apply_orb_drag};
+use crate::orbit::orb_drag::{OrbDragFeel, WellPhysicsModel, apply_orb_drag};
 use crate::orbit::well::BEACON_TILT_SPRING;
-use crate::shaders::FileOrbUniforms;
+use crate::state::AppState;
 use crate::state::selectors::{is_file_dimmed, is_file_hovered, is_milestone_spotlight_file};
-use crate::state::{AppState, HostRuntime};
 use crate::theme::{TYPE_FILE, TYPE_FILE_COOL, TYPE_MONO, TYPE_MONO_NUM, rgb_to_color};
-use crate::views::agent_chip::build_agent_chip_lod;
 use crate::views::stage::StageRenderCtx;
 use crate::widgets::{micro_tag, status_dot};
 
-#[allow(clippy::too_many_arguments)]
-pub fn build_file_orb_node(
-    ctx: StageRenderCtx<'_>,
-    host_id: &str,
-    file: &FileNode,
-    orb: &PlacedOrb,
-    orb_feel: OrbDragFeel,
-    drag_ctx: Option<(Arc<WellPhysicsModel>, usize)>,
-    z_lift: i16,
-) -> El {
-    let pal = ctx.pal;
-    let matched_id = file_matched_id(host_id, &file.path);
-    let is_inspected = ctx.inspected_id == Some(matched_id.as_str());
-    let hm = compute_heat(file, ctx.now);
-    let rgb = action_heat_rgb(file, hm.heat, pal);
-
-    let dimmed = is_file_dimmed(ctx.s, host_id, file)
-        || (ctx.s.spotlight_away && !is_milestone_spotlight_file(ctx.s, host_id, file));
-    let is_hovered = is_file_hovered(ctx.s, host_id, &file.path);
-    let is_hovered_clone_peer = !is_hovered
-        && ctx.s.hovered_file.as_ref().is_some_and(|(hid, hp)| {
-            hid == host_id && file.clones.iter().any(|c| c.peer_path == *hp)
-        });
-    let is_live = hm.freshness > 0.01;
-    let churn = thrash_norm(file);
-    let growth = growth_norm(file);
-    let crossed = crossed_threshold(file).is_some();
-    let legacy_quiet = is_legacy_quiet(file);
-    let contested = is_contested(file);
-
-    let bt = effective_bloat_tier(file);
-    // Keep clone-bearing read orbs on the shader path so highlighting a twin never pops box size.
-    let use_lightweight_orb = !orb.is_mutation
-        && file.clones.is_empty()
-        && !is_live
-        && !contested
-        && bt < 0.5
-        && !is_hovered
-        && !orb_feel.grabbed
-        && !(orb_feel.in_cluster && orb_feel.active_in_well)
-        && !(is_inspected && ctx.is_docked);
-
-    let hid_click = host_id.to_string();
-    let path_click = file.path.clone();
-    let mid_click = matched_id.clone();
-    let hid_hover = host_id.to_string();
-    let path_hover = file.path.clone();
-    let hover_grp = format!("orb-grp:{host_id}:{}", file.path);
-    let reduced_motion = ctx.reduced_motion;
-
-    let orb_opacity = if dimmed && !orb_feel.in_cluster {
-        0.15
-    } else if is_inspected && !ctx.is_docked {
-        0.22
-    } else {
-        hm.opacity
-    };
-
-    let mut node = if use_lightweight_orb {
-        let dia = orb.r * 2.0;
-        let tint_col = rgb_to_color(rgb);
-        el().key(format!("orb-{host_id}-{}", file.path))
-            .absolute(orb.cx - orb.r, orb.cy - orb.r)
-            .size(dia, dia)
-            .radius(orb.r)
-            .paint_order(z_lift + orb_feel.z_boost)
-            .fill(pal.tint(tint_col, if pal.dark { 0.16 } else { 0.12 }))
-            .border(1.4, pal.tint(tint_col, 0.58))
-            .opacity(orb_opacity)
-            .hover_group_shared(hover_grp)
-            .group_scale(1.06)
-            .motion(motion::SNAP)
-            .frame_motion(orb_feel.spring)
-            .transition(Transition::scale(0.35).combined(Transition::opacity()))
-            .on_hover_change(move |st: &mut AppState, inside: bool, _tx: &mut Tx| {
-                st.set_hovered_file(&hid_hover, &path_hover, inside);
-            })
-    } else {
-        let box_sz = (orb.r + ORB_HALO_PAD) * 2.0;
-        let shader = FileOrbUniforms {
-            heat: hm.heat,
-            freshness: hm.freshness,
-            hovered: is_hovered || orb_feel.grabbed,
-            tint_rgb: rgb,
-            bloat_tier: bt,
-            churn_norm: churn,
-            selected: (is_inspected && ctx.is_docked)
-                || is_hovered_clone_peer
-                || (orb_feel.in_cluster && orb_feel.active_in_well),
-            growth_norm: growth,
-            threshold_crossed: crossed,
-            legacy_quiet,
-            contested,
-            animate: ctx.animate_gpu && is_live,
-        }
-        .build(pal);
-
-        el().key(format!("orb-{host_id}-{}", file.path))
-            .absolute(orb.cx - orb.r - ORB_HALO_PAD, orb.cy - orb.r - ORB_HALO_PAD)
-            .size(box_sz, box_sz)
-            .radius(box_sz * 0.5)
-            .paint_order(z_lift + orb_feel.z_boost)
-            .fill(Color::TRANSPARENT)
-            .opacity(orb_opacity)
-            .hover_group_shared(hover_grp)
-            .group_scale(1.06)
-            .motion(motion::SNAP)
-            .frame_motion(orb_feel.spring)
-            .transition(Transition::scale(0.35).combined(Transition::opacity()))
-            .motion_intent(MotionIntent::PULSE)
-            .shader(shader)
-            .on_hover_change(move |st: &mut AppState, inside: bool, _tx: &mut Tx| {
-                st.set_hovered_file(&hid_hover, &path_hover, inside);
-            })
-    };
-
-    // Always attach `scale` + `scale_motion` and omit `press_scale` on draggable orbs so
-    // crossing the 3px drag threshold never triggers Rune's 1-frame stale `P_PRESS_SCALE` snap.
-    if let Some((physics, orb_idx)) = drag_ctx {
-        node = node
-            .scale(orb_feel.lift_scale)
-            .scale_motion(ORB_SCALE_SPRING)
-            .cursor(if orb_feel.grabbed {
-                Cursor::Grabbing
-            } else {
-                Cursor::Grab
-            })
-            .on_drag(move |st: &mut AppState, d: &mut Drag, tx: &mut Tx| {
-                apply_orb_drag(st, &physics, orb_idx, &mid_click, reduced_motion, d, tx);
-            });
-    } else {
-        node = node
-            .press_scale(0.95)
-            .on_press(move |st: &mut AppState, tx: &mut Tx| {
-                st.touch_interaction();
-                st.open_file_inspector(
-                    hid_click.clone(),
-                    path_click.clone(),
-                    mid_click.clone(),
-                    tx,
-                );
-            });
-    }
-
-    if !(is_inspected && !ctx.is_docked) {
-        node = node
-            .matched(matched_id)
-            .matched_in_place()
-            .matched_motion(motion::MORPH)
-            .matched_crop_centered();
-    }
-    node
+pub struct NameplateSpec<'a> {
+    pub ctx: StageRenderCtx<'a>,
+    pub host_id: &'a str,
+    pub file: &'a FileNode,
+    pub orb: &'a PlacedOrb,
+    pub display_label: &'a str,
+    pub promoted: bool,
+    pub orb_feel: OrbDragFeel,
+    pub drag_ctx: Option<(Arc<WellPhysicsModel>, usize)>,
+    pub z_lift: i16,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn build_equatorial_nameplate(
-    ctx: StageRenderCtx<'_>,
-    host_id: &str,
-    file: &FileNode,
-    orb: &PlacedOrb,
-    display_label: &str,
-    promoted: bool,
-    orb_feel: OrbDragFeel,
-    drag_ctx: Option<(Arc<WellPhysicsModel>, usize)>,
-    z_lift: i16,
-) -> El {
+pub fn build_equatorial_nameplate(spec: NameplateSpec<'_>) -> El {
+    let NameplateSpec {
+        ctx,
+        host_id,
+        file,
+        orb,
+        display_label,
+        promoted,
+        orb_feel,
+        drag_ctx,
+        z_lift,
+    } = spec;
     let pal = ctx.pal;
     let matched_id = file_matched_id(host_id, &file.path);
     let is_inspected = ctx.inspected_id == Some(matched_id.as_str());
@@ -239,7 +94,6 @@ pub fn build_equatorial_nameplate(
         row1 = row1.child(micro_tag("DEL", pal.delete_coral, pal));
     }
 
-    // Single primary alarm slot on row1 by strict priority to avoid badge soup.
     let sig = &file.signals;
     let has_critical_alarm = sig.secret_leak_line.is_some()
         || contested
@@ -517,46 +371,4 @@ pub fn build_plate_leader_tick(
             .frame_motion(frame_spring)
             .fill(ctx.pal.tint(tint, 0.55)),
     )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn build_orbit_agent_beacon(
-    ctx: StageRenderCtx<'_>,
-    h: &HostRuntime,
-    a: &AgentInfo,
-    beacon: &PlacedAgentBeacon,
-    blocked_total: usize,
-    any_err: bool,
-    focus_repo_on_click: Option<String>,
-    frame_spring: Spring,
-    tilt: f32,
-    z_lift: i16,
-) -> El {
-    let mut folded_ids = Vec::with_capacity(1 + beacon.extra_agent_ids.len());
-    folded_ids.push(beacon.agent_id.clone());
-    folded_ids.extend(beacon.extra_agent_ids.iter().cloned());
-    let chip = build_agent_chip_lod(
-        ctx.s,
-        h,
-        a,
-        &folded_ids,
-        ctx.pal,
-        false,
-        beacon.compact,
-        blocked_total,
-        any_err,
-        focus_repo_on_click,
-    );
-    let bw = beacon.w.clamp(96.0, (ctx.stage_w - 16.0).max(96.0));
-    let left = beacon.x - bw * 0.5;
-    el().key(format!("orbit-beacon-{}-{}", h.config.id, a.id))
-        .absolute(left, beacon.y - 14.0)
-        .w(bw)
-        .paint_order(20 + z_lift)
-        .frame_motion(frame_spring)
-        .rotate(tilt)
-        .rotate_motion(BEACON_TILT_SPRING)
-        .transition(Transition::scale(0.88).combined(Transition::opacity()))
-        .center()
-        .child(chip)
 }

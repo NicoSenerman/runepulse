@@ -8,8 +8,8 @@ use crate::format::file_matched_id;
 use crate::orbit::layout::{LabelTier, PlacedRepoWell};
 use crate::orbit::metrics::is_generated_or_lockfile;
 use crate::orbit::nodes::{
-    build_equatorial_nameplate, build_file_orb_node, build_orbit_agent_beacon,
-    build_plate_leader_tick,
+    FileOrbSpec, NameplateSpec, OrbitBeaconSpec, build_equatorial_nameplate, build_file_orb_node,
+    build_orbit_agent_beacon, build_plate_leader_tick,
 };
 use crate::orbit::orb_drag::{OrbDragFeel, WellPhysicsModel};
 use crate::orbit::well::WellDragFeel;
@@ -69,15 +69,15 @@ pub(super) fn add_orbs_beacons_and_plates(mut canvas: El, input: EntityLayersInp
                     base_spring,
                 );
                 let drag_ctx = (!ctx.in_all_zone).then(|| (Arc::clone(&well_physics[wi]), oi));
-                canvas = canvas.child(build_file_orb_node(
+                canvas = canvas.child(build_file_orb_node(FileOrbSpec {
                     ctx,
                     host_id,
                     file,
                     orb,
                     orb_feel,
                     drag_ctx,
-                    feel.z_lift,
-                ));
+                    z_lift: feel.z_lift,
+                }));
                 if let Some(tick) = build_plate_leader_tick(
                     ctx,
                     host_id,
@@ -139,17 +139,17 @@ pub(super) fn add_orbs_beacons_and_plates(mut canvas: El, input: EntityLayersInp
                 .get(&file.path)
                 .map(String::as_str)
                 .unwrap_or(&file.filename);
-            canvas = canvas.child(build_equatorial_nameplate(
+            canvas = canvas.child(build_equatorial_nameplate(NameplateSpec {
                 ctx,
                 host_id,
                 file,
                 orb,
-                label,
-                false,
+                display_label: label,
+                promoted: false,
                 orb_feel,
                 drag_ctx,
-                feel.z_lift,
-            ));
+                z_lift: feel.z_lift,
+            }));
         }
     }
 
@@ -179,18 +179,18 @@ pub(super) fn add_orbs_beacons_and_plates(mut canvas: El, input: EntityLayersInp
                 let focus_repo_on_click = (focused_root.is_none()
                     && !beacon.extra_agent_ids.is_empty())
                 .then(|| well.root.clone());
-                canvas = canvas.child(build_orbit_agent_beacon(
+                canvas = canvas.child(build_orbit_agent_beacon(OrbitBeaconSpec {
                     ctx,
-                    h,
+                    host: h,
                     agent,
                     beacon,
                     blocked_total,
                     any_err,
                     focus_repo_on_click,
-                    feel.beacon_spring,
-                    feel.beacon_tilt,
-                    feel.z_lift,
-                ));
+                    frame_spring: feel.beacon_spring,
+                    tilt: feel.beacon_tilt,
+                    z_lift: feel.z_lift,
+                }));
             }
         }
     }
@@ -201,9 +201,17 @@ pub(super) fn add_orbs_beacons_and_plates(mut canvas: El, input: EntityLayersInp
             .get(&file.path)
             .map(String::as_str)
             .unwrap_or(&file.filename);
-        canvas = canvas.child(build_equatorial_nameplate(
-            ctx, host_id, file, orb, label, true, orb_feel, drag_ctx, z_lift,
-        ));
+        canvas = canvas.child(build_equatorial_nameplate(NameplateSpec {
+            ctx,
+            host_id,
+            file,
+            orb,
+            display_label: label,
+            promoted: true,
+            orb_feel,
+            drag_ctx,
+            z_lift,
+        }));
     }
 
     canvas

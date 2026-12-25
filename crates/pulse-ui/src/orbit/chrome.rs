@@ -61,19 +61,32 @@ pub fn choose_crest_mode(well_radius: f32, compact_well: bool, zoom_scale: f32) 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn estimate_crest_size(
-    repo_name: &str,
-    branch: Option<&str>,
-    bloated_count: usize,
-    hidden_labels: usize,
-    has_bulk: bool,
-    has_tidy: bool,
-    in_all_zone: bool,
-    well_radius: f32,
-    mode: CrestMode,
-    stage_w: f32,
-) -> (f32, f32) {
+pub struct CrestSizeSpec<'a> {
+    pub repo_name: &'a str,
+    pub branch: Option<&'a str>,
+    pub bloated_count: usize,
+    pub hidden_labels: usize,
+    pub has_bulk: bool,
+    pub has_tidy: bool,
+    pub in_all_zone: bool,
+    pub well_radius: f32,
+    pub mode: CrestMode,
+    pub stage_w: f32,
+}
+
+pub fn estimate_crest_size(spec: CrestSizeSpec<'_>) -> (f32, f32) {
+    let CrestSizeSpec {
+        repo_name,
+        branch,
+        bloated_count,
+        hidden_labels,
+        has_bulk,
+        has_tidy,
+        in_all_zone,
+        well_radius,
+        mode,
+        stage_w,
+    } = spec;
     let max_stage_w = (stage_w - 20.0).max(160.0);
     match mode {
         CrestMode::Overview => {
@@ -120,21 +133,30 @@ pub fn estimate_crest_size(
     }
 }
 
+pub struct ChromeResolveOpts<'a> {
+    pub stage_w: f32,
+    pub canvas_h: f32,
+    pub zoom_scale: f32,
+    pub cull_viewport: bool,
+    pub allow_top_crest_pin: bool,
+    pub in_all_zone: bool,
+    pub has_tidy: &'a [bool],
+}
+
 /// Global collision-free layout pass for repo crests and orbiting agent beacons across all wells.
 ///
 /// Runs both in base layout (100% zoom) and after camera projection / orb expansion / repo drag
 /// so zooming out simplifies crests & folds multi-beacons rather than smashing chrome into overlaps.
-#[allow(clippy::too_many_arguments)]
-pub fn resolve_well_chrome(
-    wells: &mut [PlacedRepoWell],
-    stage_w: f32,
-    canvas_h: f32,
-    zoom_scale: f32,
-    cull_viewport: bool,
-    allow_top_crest_pin: bool,
-    in_all_zone: bool,
-    has_tidy: &[bool],
-) {
+pub fn resolve_well_chrome(wells: &mut [PlacedRepoWell], opts: ChromeResolveOpts<'_>) {
+    let ChromeResolveOpts {
+        stage_w,
+        canvas_h,
+        zoom_scale,
+        cull_viewport,
+        allow_top_crest_pin,
+        in_all_zone,
+        has_tidy,
+    } = opts;
     if wells.is_empty() {
         return;
     }
@@ -146,18 +168,18 @@ pub fn resolve_well_chrome(
     for (i, w) in wells.iter_mut().enumerate() {
         let mode = choose_crest_mode(w.radius, w.compact, zoom_scale);
         let tidy = has_tidy.get(i).copied().unwrap_or(false);
-        let (cw, ch) = estimate_crest_size(
-            &w.repo_name,
-            w.branch.as_deref(),
-            w.bloated_count,
-            w.hidden_labels,
-            w.has_bulk,
-            tidy,
+        let (cw, ch) = estimate_crest_size(CrestSizeSpec {
+            repo_name: &w.repo_name,
+            branch: w.branch.as_deref(),
+            bloated_count: w.bloated_count,
+            hidden_labels: w.hidden_labels,
+            has_bulk: w.has_bulk,
+            has_tidy: tidy,
             in_all_zone,
-            w.radius,
+            well_radius: w.radius,
             mode,
             stage_w,
-        );
+        });
         w.crest_mode = mode;
         w.crest_w = cw;
         w.crest_h = ch;

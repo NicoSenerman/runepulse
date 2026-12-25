@@ -10,7 +10,7 @@ use pulse_protocol::{AgentInfo, AgentStatus, FileNode};
 use rune::{Color, Cursor, Drag, El, MagnifyEvent, Tx, WheelEvent, col, el};
 
 use crate::format::build_display_names_capped;
-use crate::orbit::chrome::resolve_well_chrome;
+use crate::orbit::chrome::{ChromeResolveOpts, resolve_well_chrome};
 use crate::orbit::labels::place_global_labels_for_zoom;
 use crate::orbit::layout::{AgentPackInput, RepoPackInput};
 use crate::orbit::metrics::is_bloated_alarm;
@@ -272,13 +272,15 @@ pub fn build_orbital_constellation(
         };
         resolve_well_chrome(
             &mut placed_wells,
-            ctx.stage_w,
-            chrome_h,
-            zoom_scale,
-            camera_active,
-            has_orb_offsets,
-            ctx.in_all_zone,
-            &has_tidy_flags,
+            ChromeResolveOpts {
+                stage_w: ctx.stage_w,
+                canvas_h: chrome_h,
+                zoom_scale,
+                cull_viewport: camera_active,
+                allow_top_crest_pin: has_orb_offsets,
+                in_all_zone: ctx.in_all_zone,
+                has_tidy: &has_tidy_flags,
+            },
         );
     }
 
@@ -313,13 +315,15 @@ pub fn build_orbital_constellation(
         if hidden_flipped {
             resolve_well_chrome(
                 &mut placed_wells,
-                ctx.stage_w,
-                label_h,
-                zoom_scale,
-                camera_active,
-                has_orb_offsets,
-                ctx.in_all_zone,
-                &has_tidy_flags,
+                ChromeResolveOpts {
+                    stage_w: ctx.stage_w,
+                    canvas_h: label_h,
+                    zoom_scale,
+                    cull_viewport: camera_active,
+                    allow_top_crest_pin: has_orb_offsets,
+                    in_all_zone: ctx.in_all_zone,
+                    has_tidy: &has_tidy_flags,
+                },
             );
             place_global_labels_for_zoom(
                 &mut placed_wells,

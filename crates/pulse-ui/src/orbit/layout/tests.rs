@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use pulse_protocol::{FileNode, PulseAction};
 
-use super::super::chrome::{CrestMode, resolve_well_chrome};
+use super::super::chrome::{ChromeResolveOpts, CrestMode, resolve_well_chrome};
 use super::{AgentPackInput, LabelTier, PlacedOrb, RepoPackInput, layout_orbital_stage};
 
 fn dummy_file(repo: &str, idx: usize, lines: u32) -> FileNode {
@@ -276,7 +276,18 @@ fn ten_repos_on_widescreen_use_full_width_with_zero_crest_or_beacon_overlaps() {
         w.cy = (w.cy - stage_h * 0.5) * 0.70 + stage_h * 0.5;
         w.radius *= 0.70;
     }
-    resolve_well_chrome(&mut wells, stage_w, canvas_h, 0.70, true, false, false, &[]);
+    resolve_well_chrome(
+        &mut wells,
+        ChromeResolveOpts {
+            stage_w,
+            canvas_h,
+            zoom_scale: 0.70,
+            cull_viewport: true,
+            allow_top_crest_pin: false,
+            in_all_zone: false,
+            has_tidy: &[],
+        },
+    );
 
     assert!(wells.iter().all(|w| w.crest_mode == CrestMode::Overview));
     assert_eq!(wells[0].beacons.len(), 1);
